@@ -150,7 +150,7 @@ class ScopePolicy(BaseModel):
         if action not in READ_ONLY_ACTIONS and not self.allow_high_risk:
             raise PermissionError(f"Action '{action}' requires high-risk approval")
 
-        if (self.allowed_targets or self.require_scope) and not _target_in_scope(
+        if (self.allowed_targets or self.allowed_domains or self.require_scope) and not _target_in_scope(
             target, self.allowed_targets, self.allowed_domains
         ):
             raise PermissionError(f"Target '{target}' is outside allowed scope")
@@ -169,7 +169,7 @@ class ScopePolicy(BaseModel):
         """
         if self.require_scope:
             self.require_scope_ready()
-        if (self.allowed_targets or self.require_scope) and not _target_in_scope(
+        if (self.allowed_targets or self.allowed_domains or self.require_scope) and not _target_in_scope(
             target, self.allowed_targets, self.allowed_domains
         ):
             raise PermissionError(f"Target '{target}' is outside allowed scope")

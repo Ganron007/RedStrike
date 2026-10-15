@@ -6,6 +6,7 @@ import shlex
 import signal
 import subprocess
 import time
+from collections.abc import Callable
 from shutil import which
 from typing import Any
 
@@ -168,9 +169,15 @@ def linux_ssh_base() -> list[str] | None:
 
 
 class CommandRunner:
-    def __init__(self, timeout_seconds: int = 300, c2_client: Any = None):
+    def __init__(
+        self,
+        timeout_seconds: int = 300,
+        c2_client: Any = None,
+        c2_client_factory: Callable[[C2Backend], Any] | None = None,
+    ):
         self.timeout_seconds = timeout_seconds
         self.c2_client = c2_client
+        self.c2_client_factory = c2_client_factory
 
     def run(self, command: list[str] | CallSpec, *, timeout_seconds: int | None = None) -> CommandResult:
         if isinstance(command, CallSpec):
@@ -273,9 +280,17 @@ class CommandRunner:
         from redstrike.c2 import get_c2_client
 
         timeout = timeout_seconds or self.timeout_seconds
-        client = self.c2_client
+        backend = spec.c2_backend or C2Backend.SLIVER
+        client = self.c2_client_factory(backend) if self.c2_client_factory else self.c2_client
+        client_backend = getattr(client, "backend", None)
+        if client_backend is not None:
+            try:
+                backend_matches = C2Backend(client_backend) == backend
+            except ValueError:
+                backend_matches = False
+            if not backend_matches:
+                client = None
         if client is None:
-            backend = spec.c2_backend or C2Backend.SLIVER
             client = get_c2_client(backend)
 
         if spec.c2_task_type == C2TaskType.EXECUTE_ASSEMBLY:

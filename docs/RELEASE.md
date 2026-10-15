@@ -2,7 +2,9 @@
 
 Current version lives in **both** `pyproject.toml` and `redstrike/__init__.py` (keep them equal).
 
-Do not tag or upload to PyPI until the operator asks. Deployment tests come later.
+Do not tag or upload to PyPI until the operator asks. Clean-download deployment
+certification is a mandatory final gate before any public v1 tag; deployment
+tests must pass before release, not afterward.
 
 ## Public-tree checklist (run before a GitHub push)
 

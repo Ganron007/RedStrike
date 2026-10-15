@@ -152,10 +152,10 @@ Built-in profiles (passed with `--profile`; your YAML overlays them):
 | Profile | Default use |
 |---|---|
 | `gated` | Safe profile (Default). Read-only observe/assess. High-risk jumps pause for HITL approval. **Start here.** |
-| `autonomous` | Unrestricted AI agency under `scope.yaml` IP/CIDRs. |
+| `autonomous` | AI agency under `scope.yaml` IP/CIDRs; standalone HITL gates remain active. |
 | `standalone` | Alias for `gated`. |
 | `campaign` | Alias for `autonomous`. |
-| `lab-ungated` | Opt-in fully ungated execution. **Requires** non-empty targets and domains in `scope.yaml` (`--ungated --scope`). |
+| `lab-ungated` | Opt-in scope-policy profile. **Requires** non-empty targets and domains in `scope.yaml` (`--ungated --scope`); standalone HITL gates remain active. |
 | `lab-readonly` | Gated read-only variant. |
 | `validate-gated` | `observe`+`assess`+`validate` with high-risk ON (unlike `gated`) and longer cooldowns. |
 | `adcs-deep` | ADCS-focused (`assess`+`validate`, high-risk ON). |
@@ -260,12 +260,17 @@ redstrike graph approve --gate dcsync --engage YOUR_ENGAGE_ID
 
 Do not bypass HITL on public or shared infrastructure.
 
-Autonomous / Ungated option (scope is mandatory):
+Autonomous / Ungated scope-policy option (scope is mandatory):
 
 ```bash
 redstrike-api --ungated --scope scope.yaml --host 127.0.0.1 --port 8890
 redstrike graph run --profile autonomous --scope scope.yaml --execute ...
 ```
+
+Standalone `--execute` remains operator-gated. Setting `CADRE_ROOT` opts into
+the CADRE-integrated profile, where HITL gates are disabled unless
+`REDSTRIKE_REQUIRE_HITL=1` is set. With approval prompts disabled, gated graph
+nodes still require `allow_high_risk: true` in the scope policy.
 
 Optional SSH to a Windows beachhead (no defaults in this repo):
 
@@ -302,7 +307,7 @@ redstrike graph run --engage default --beachhead windows --phase 1-3 --c2 --c2-b
   --c2-endpoint "docker exec -i c2stack-meridian-1 meridian"
 
 # Mythic (Apollo agents) via REST webhooks (container port 17443, host-published as 7443);
-# set MYTHIC_USERNAME / MYTHIC_PASSWORD (defaults mythic_admin / mythic)
+# configure MYTHIC_API_KEY or MYTHIC_USERNAME / MYTHIC_PASSWORD before tasking
 redstrike graph run --engage default --beachhead windows --phase 1-3 --c2 --c2-backend mythic --c2-session <callback-id> \
   --c2-endpoint http://127.0.0.1:7443
 
@@ -317,6 +322,18 @@ Notes:
 - Havoc in-memory .NET execution (`dotnet`) requires the assembly staged inside the portal container first: `docker cp <assembly> c2stack-portal-1:/tmp/`.
 - Mythic task output is read from Mythic's `response` table via the `c2stack-mythic_postgres-1` container; lateral movement goes through `c2.mythic.psexec` (agent command tasking — where the agent lacks it, use `shell` + `sc.exe`).
 
+For the served RedStrike API and cockpit, configure C2 destinations on the API
+process: `C2STACK_PORTAL_URL` for C2Stack, `REDSTRIKE_C2_MYTHIC_ENDPOINT`
+(default `http://127.0.0.1:7443`) for Mythic, and
+`REDSTRIKE_C2_MERIDIAN_COMMAND` (default `meridian`) for the Meridian CLI
+command. API request bodies cannot redirect these server-side clients. The
+local CLI still accepts `--c2-endpoint` for operator-controlled runs. The
+cockpit reads the server-configured C2Stack endpoint automatically. API-side
+local file staging and build-output writes are disabled by default; set
+`REDSTRIKE_API_C2_FILE_ROOT` to an existing directory if those server-side
+file operations are needed. Staged files, downloaded outputs, and local Sliver
+or Mythic assembly files must resolve inside that directory.
+
 ### 3. (Optional) Entra ID / hybrid tooling
 
 `redstrike check --version-gated` covers the hybrid-identity tool category. Install what your engagement needs:
@@ -329,7 +346,12 @@ Notes:
 - **AADInternals** — `Install-Module AADInternals` (PowerShell); probed via `Get-Module -ListAvailable` (verified live at 0.9.7; recommended 0.11.0).
 - **ADFS spray** — no canonical tool (forge your own choice); drive it with the raw-args shim `entra.adfs_spray`.
 
-Cloud runs fail closed until `scope.yaml` lists `allowed_tenants` (and/or `allowed_cloud_domains`); the cloud-takeover step (`entra.kerberos_ticket`) is additionally gated by the `cloud_takeover` HITL gate.
+Cloud runs fail closed until `scope.yaml` lists `allowed_tenants` (and/or
+`allowed_cloud_domains`). Live Entra intents must also pass a tenant value that
+their typed builder actually consumes; ambient-context operations are blocked
+until they can bind to the declared tenant. The example graph marks those
+unbound operations as stubs. Cloud-takeover steps additionally use the
+`cloud_takeover` HITL gate.
 
 ### 4. Build, stage, and inspect the stack (`redstrike c2`)
 

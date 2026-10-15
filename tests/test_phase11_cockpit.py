@@ -249,7 +249,12 @@ def test_api_campaign_graph_endpoint(tmp_path: Path, monkeypatch) -> None:
     from test_api import _OkService
 
     monkeypatch.setattr(server, "ActiveDirectoryAssessmentService", _OkService)
-    client = TestClient(server.create_app())
+    scope = tmp_path / "scope.yaml"
+    scope.write_text(
+        'allowed_targets: ["10.0.0.0/24"]\nallowed_domains: ["corp.local"]\nrequire_scope: true\n',
+        encoding="utf-8",
+    )
+    client = TestClient(server.create_app(scope_path=str(scope), ungated=True))
     graph = tmp_path / "ui-g.yaml"
     graph.write_text(
         "version: 1\nname: ui-graph\nnodes:\n"
@@ -281,7 +286,12 @@ def test_api_campaign_status_flattens_live_state(tmp_path: Path, monkeypatch) ->
 
     monkeypatch.setenv("REDSTRIKE_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(server, "ActiveDirectoryAssessmentService", _OkService)
-    client = TestClient(server.create_app())
+    scope = tmp_path / "scope.yaml"
+    scope.write_text(
+        'allowed_targets: ["10.0.0.0/24"]\nallowed_domains: ["example.test"]\nrequire_scope: true\n',
+        encoding="utf-8",
+    )
+    client = TestClient(server.create_app(scope_path=str(scope), ungated=True))
 
     start = client.post("/campaign/start", json={"engagement_id": "ui-flat"})
     assert start.status_code == 200
@@ -387,11 +397,18 @@ def test_api_campaign_graphs_and_topology(monkeypatch) -> None:
 
 def test_api_campaign_teardown_endpoint(tmp_path: Path, monkeypatch) -> None:
     from test_api import _OkService
+
     from redstrike.runtime.teardown import TeardownQueue, save_queue
 
+    monkeypatch.setenv("CADRE_ROOT", str(tmp_path / "CADRE"))
     monkeypatch.setenv("REDSTRIKE_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(server, "ActiveDirectoryAssessmentService", _OkService)
-    client = TestClient(server.create_app())
+    scope = tmp_path / "scope.yaml"
+    scope.write_text(
+        'allowed_targets: ["10.0.0.0/24"]\nallowed_domains: ["corp.local"]\nrequire_scope: true\n',
+        encoding="utf-8",
+    )
+    client = TestClient(server.create_app(scope_path=str(scope), ungated=True))
 
     import sys
 

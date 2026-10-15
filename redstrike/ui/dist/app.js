@@ -27,7 +27,6 @@ const state = {
   journalEvents: [],
   credentials: [],
   c2Sessions: [],
-  c2Endpoint: sessionStorage.getItem("rs.c2Endpoint") || "http://127.0.0.1:8000",
   teardownActions: [],
   topology: null,
   cy: null,
@@ -741,12 +740,11 @@ function exportCredentialsJSON() {
 
 /* ================= C2 FLEET (C2STACK INTEGRATION) ================= */
 async function refreshC2Fleet() {
-  const endpoint = state.c2Endpoint || $("c2EndpointInput")?.value.trim() || undefined;
   showToast("Probing C2Stack Flight Control portal...", "info", 2000);
   try {
     const res = await api("/c2/stack/sessions", {
       method: "POST",
-      body: { endpoint: endpoint || null },
+      body: {},
     });
     if (res.sessions && Array.isArray(res.sessions)) {
       state.c2Sessions = res.sessions;
@@ -766,7 +764,7 @@ async function refreshC2Fleet() {
       meridian: { ok: false, error: "Unreachable" },
     });
     renderC2Fleet();
-    showToast(`C2Stack portal unreachable at ${endpoint || "default"}: ${e.message}`, "warning");
+    showToast(`C2Stack portal unreachable: ${e.message}`, "warning");
   }
 }
 
@@ -811,7 +809,7 @@ function renderC2Fleet() {
     if (empty) {
       empty.style.display = "flex";
       empty.querySelector("p").textContent =
-        `No active C2 implant sessions detected on C2Stack portal (${state.c2Endpoint || "http://127.0.0.1:8000"}). Launch C2Stack docker containers or deploy implants to populate fleet.`;
+        `No active C2 implant sessions detected on the C2Stack portal configured on the RedStrike API server. Launch C2Stack containers or deploy implants to populate the fleet.`;
     }
     return;
   }
@@ -819,7 +817,10 @@ function renderC2Fleet() {
 
   sessions.forEach((s) => {
     const tr = document.createElement("tr");
-    const isAlive = s.is_alive !== undefined ? Boolean(s.is_alive) : true;
+    const isAlive = s.is_alive === true;
+    const isDead = s.is_alive === false;
+    const liveness = isAlive ? "Active" : isDead ? "Dead" : "Unknown";
+    const livenessDot = isAlive ? "dot-verified" : isDead ? "dot-failed" : "dot-pending";
     tr.innerHTML = `
       <td><code>${esc(s.session_id || s.id)}</code></td>
       <td><span class="badge-tag">${esc(s.backend || "sliver")}</span></td>
@@ -829,8 +830,8 @@ function renderC2Fleet() {
       <td><code>${esc(s.transport || "mtls:8888")}</code></td>
       <td>${esc(s.last_checkin || "Just now")}</td>
       <td>
-        <span class="badge-dot ${isAlive ? "dot-verified" : "dot-failed"}"></span>
-        ${isAlive ? "Active" : "Dead"}
+        <span class="badge-dot ${livenessDot}"></span>
+        ${liveness}
       </td>
     `;
     tbody.appendChild(tr);
@@ -1193,7 +1194,6 @@ function persist() {
   sessionStorage.setItem("rs.apiKey", state.apiKey);
   sessionStorage.setItem("rs.engage", state.engagement);
   sessionStorage.setItem("rs.graph", state.graphPath);
-  sessionStorage.setItem("rs.c2Endpoint", state.c2Endpoint);
 }
 
 function initEventHandlers() {
@@ -1299,12 +1299,6 @@ function initEventHandlers() {
   $("btnExportCreds")?.addEventListener("click", exportCredentialsJSON);
 
   // C2 Fleet
-  if ($("c2EndpointInput")) $("c2EndpointInput").value = state.c2Endpoint;
-  $("c2EndpointInput")?.addEventListener("change", (e) => {
-    state.c2Endpoint = e.target.value.trim();
-    persist();
-    refreshC2Fleet();
-  });
   $("btnRefreshC2")?.addEventListener("click", refreshC2Fleet);
 
   // Journal
@@ -1352,7 +1346,6 @@ function initEventHandlers() {
     if ($("apiBase")) $("apiBase").value = state.apiBase;
     if ($("apiKey")) $("apiKey").value = state.apiKey;
     if ($("modalEngageId")) $("modalEngageId").value = state.engagement;
-    if ($("modalC2Endpoint")) $("modalC2Endpoint").value = state.c2Endpoint;
     $("settingsModal")?.classList.remove("hidden");
   });
   $("btnCloseSettingsModal")?.addEventListener("click", () => $("settingsModal")?.classList.add("hidden"));
@@ -1360,10 +1353,6 @@ function initEventHandlers() {
     state.apiBase = $("apiBase")?.value.trim() || "";
     state.apiKey = $("apiKey")?.value.trim() || "";
     state.engagement = $("modalEngageId")?.value.trim() || "demo";
-    if ($("modalC2Endpoint")) {
-      state.c2Endpoint = $("modalC2Endpoint").value.trim() || "http://127.0.0.1:8000";
-      if ($("c2EndpointInput")) $("c2EndpointInput").value = state.c2Endpoint;
-    }
     if ($("engageId")) $("engageId").value = state.engagement;
     persist();
     $("settingsModal")?.classList.add("hidden");

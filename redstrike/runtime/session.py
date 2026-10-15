@@ -38,7 +38,7 @@ def default_seed_path() -> Path | None:
         p = Path(str(data_p))
         if p.is_file():
             return p
-    except Exception:
+    except (AttributeError, ModuleNotFoundError, OSError, TypeError, ValueError):
         pass
     return None
 

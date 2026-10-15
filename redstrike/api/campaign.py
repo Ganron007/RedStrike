@@ -10,11 +10,13 @@ from redstrike.core.policy import ScopePolicy
 from redstrike.core.runner import CommandRunner, redact_argv
 from redstrike.core.secrets import scrub_output
 from redstrike.runtime.graph import (
+    CLOUD_TARGET_ARG_KEYS,
+    cloud_targets_from_args,
     collect_scope_targets,
     load_campaign_graph,
     resolve_graph_path,
 )
-from redstrike.runtime.hitl import KNOWN_GATES, EngagementStore
+from redstrike.runtime.hitl import KNOWN_GATES, EngagementStore, hitl_required
 from redstrike.runtime.intents import DEFAULT_REGISTRY
 from redstrike.runtime.ledger import CredentialLedger
 from redstrike.runtime.session import CampaignSession
@@ -162,7 +164,7 @@ def resolve_run_flags(
     stop_on_hitl: bool | None,
     ungated: bool,
 ) -> tuple[bool, bool]:
-    """Standalone defaults to dry-run + HITL stop. Ungated defaults to live, no gate."""
+    """Standalone defaults to dry-run + HITL stop; CADRE integration may run live."""
     resolved_dry = dry_run if dry_run is not None else (not ungated)
     resolved_stop = stop_on_hitl if stop_on_hitl is not None else (not ungated)
     return resolved_dry, resolved_stop
@@ -177,6 +179,11 @@ def _session(
     *,
     policy: ScopePolicy | None = None,
 ) -> CampaignSession:
+    # The hosted API is governed by its server profile. A request can select a
+    # graph and phase, but it cannot turn a gated server into an autonomous one.
+    profile = getattr(req, "profile", None)
+    if policy is not None:
+        profile = "autonomous" if policy.ungated else "gated"
     return CampaignSession(
         req.engagement_id,
         beachhead=getattr(req, "beachhead", "windows") or "windows",
@@ -188,7 +195,7 @@ def _session(
         branches=getattr(req, "branches", "spine") or "spine",
         prefer_script=bool(getattr(req, "prefer_script", False)),
         node_ids=getattr(req, "nodes", None),
-        profile=getattr(req, "profile", None),
+        profile=profile,
         c2_enabled=bool(getattr(req, "c2_enabled", False)),
         c2_backend=getattr(req, "c2_backend", "sliver"),
         c2_session_id=getattr(req, "c2_session", None),
@@ -216,7 +223,13 @@ def intent_execute(
 ) -> dict[str, Any]:
     if not policy.ungated:
         raise PermissionError("intent execute requires --ungated (scope-gated lab mode)")
+    if hitl_required("autonomous", policy=policy):
+        raise PermissionError(
+            "intent execute is blocked while operator approval is required; "
+            "the standalone API has no per-command approval endpoint"
+        )
     target, domain, targets = scope_from_intent_args(req.args)
+    cloud_targets = cloud_targets_from_args(req.args)
     for candidate in targets:
         policy.assert_allowed(
             action="intent_execute",
@@ -224,6 +237,22 @@ def intent_execute(
             domain=domain,
             mode=req.mode,
         )
+    if req.intent.startswith("entra.") and not cloud_targets:
+        raise PermissionError(
+            "Entra intent execution requires an explicit tenant or cloud_domain target"
+        )
+    if req.intent.startswith("entra."):
+        accepted = DEFAULT_REGISTRY.accepted_argument_names(req.intent)
+        if not any(
+            key in accepted and req.args.get(key) not in (None, "")
+            for key in CLOUD_TARGET_ARG_KEYS
+        ):
+            raise PermissionError(
+                f"Entra intent '{req.intent}' does not accept an explicit tenant argument; "
+                "its execution cannot be bound to the allowed tenant"
+            )
+    for tenant in cloud_targets:
+        policy.assert_cloud_scope(tenant)
     argv = DEFAULT_REGISTRY.build(req.intent, req.args)
     result = (runner or CommandRunner()).run(argv)
     return {
@@ -240,8 +269,10 @@ def intent_execute(
     }
 
 
-def campaign_start(req: CampaignStartRequest) -> dict[str, Any]:
-    return _session(req).start()
+def campaign_start(
+    req: CampaignStartRequest, *, policy: ScopePolicy | None = None
+) -> dict[str, Any]:
+    return _session(req, policy=policy).start()
 
 
 def campaign_approve(req: CampaignApproveRequest) -> dict[str, Any]:
@@ -253,16 +284,18 @@ def campaign_approve(req: CampaignApproveRequest) -> dict[str, Any]:
 def campaign_run_phase(
     req: CampaignRunRequest, *, ungated: bool = False, policy: ScopePolicy | None = None
 ) -> dict[str, Any]:
+    effective_ungated = bool(ungated) and not hitl_required("autonomous", policy=policy)
     dry_run, stop_on_hitl = resolve_run_flags(
         dry_run=req.dry_run,
         stop_on_hitl=req.stop_on_hitl,
-        ungated=ungated,
+        ungated=effective_ungated,
     )
+    profile = req.profile if policy is None else ("autonomous" if effective_ungated else "gated")
     return _session(req, policy=policy).run_phase(
         req.phase,
         dry_run=dry_run,
         stop_on_hitl=stop_on_hitl,
-        profile=req.profile,
+        profile=profile,
         rerun=bool(req.rerun),
     )
 
@@ -305,22 +338,19 @@ def campaign_status(req: CampaignStatusRequest) -> dict[str, Any]:
         for cred in (ledger.get(name) for name in ledger.names())
         if cred is not None
     ]
-    try:
-        from redstrike.runtime.teardown import load_queue
+    from redstrike.runtime.teardown import load_queue
 
-        td_queue = load_queue(session.store.dir / "teardown.json")
-        data["teardown"] = [
-            {
-                "name": a.name,
-                "target": a.target,
-                "description": a.description,
-                "executed": a.executed,
-                "success": a.success,
-            }
-            for a in td_queue.all_actions
-        ]
-    except Exception:
-        data["teardown"] = []
+    td_queue = load_queue(session.store.dir / "teardown.json")
+    data["teardown"] = [
+        {
+            "name": a.name,
+            "target": a.target,
+            "description": a.description,
+            "executed": a.executed,
+            "success": a.success,
+        }
+        for a in td_queue.all_actions
+    ]
     return data
 
 
@@ -428,7 +458,9 @@ class CampaignTeardownRequest(BaseModel):
     execute: bool = False
 
 
-def campaign_teardown(req: CampaignTeardownRequest) -> dict[str, Any]:
+def campaign_teardown(
+    req: CampaignTeardownRequest, *, policy: ScopePolicy | None = None
+) -> dict[str, Any]:
     """Inspect or execute registered reversible actions for an engagement."""
     from redstrike.core.runner import CommandRunner, redact_argv
     from redstrike.runtime.hitl import EngagementStore
@@ -464,6 +496,27 @@ def campaign_teardown(req: CampaignTeardownRequest) -> dict[str, Any]:
             ],
         }
 
+    if policy is None or not policy.ungated or hitl_required("autonomous", policy=policy):
+        raise PermissionError(
+            "API teardown execution requires an explicitly ungated server profile; "
+            "the standalone gated server has no teardown approval endpoint"
+        )
+    if not policy.allow_high_risk:
+        raise PermissionError(
+            "API teardown execution requires allow_high_risk=true in the server scope policy"
+        )
+    for action in queue.pending:
+        if not action.target:
+            raise PermissionError(
+                f"teardown action '{action.name}' has no target; refusing unscoped execution"
+            )
+        try:
+            policy.assert_target_in_scope(action.target)
+        except PermissionError as exc:
+            raise PermissionError(
+                f"teardown action '{action.name}' target '{action.target}' is out of scope: {exc}"
+            ) from exc
+
     runner = CommandRunner()
     summary: list[dict[str, Any]] = []
     failed = 0
@@ -495,7 +548,7 @@ def campaign_teardown(req: CampaignTeardownRequest) -> dict[str, Any]:
                 "success": res.success,
                 "return_code": res.return_code,
             })
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - report this cleanup failure and continue the queue
             action.executed = True
             action.success = False
             failed += 1
@@ -531,7 +584,7 @@ def campaign_list_graphs() -> dict[str, Any]:
             seen.add(p.name)
             try:
                 g = load_campaign_graph(p)
-                phases = sorted(list({n.phase for n in g.nodes}))
+                phases = sorted({n.phase for n in g.nodes})
                 rel_path = f"examples/{p.name}" if sdir == examples_dir else f"redstrike/data/{p.name}"
                 graphs.append({
                     "name": g.name,
@@ -540,7 +593,7 @@ def campaign_list_graphs() -> dict[str, Any]:
                     "node_count": len(g.nodes),
                     "phases": phases,
                 })
-            except Exception:
+            except Exception:  # noqa: BLE001, S112 - skip one malformed optional graph and list the rest
                 continue
     return {"graphs": graphs}
 
@@ -677,6 +730,8 @@ def campaign_stream(
     req: CampaignStreamRequest, *, ungated: bool = False, policy: ScopePolicy | None = None
 ) -> dict[str, Any]:
     spec = resolve_stream(req.stream)
+    effective_ungated = bool(ungated) and not hitl_required("autonomous", policy=policy)
+    profile = req.profile if policy is None else ("autonomous" if effective_ungated else "gated")
     session = CampaignSession(
         req.engagement_id,
         beachhead=req.beachhead or spec["beachhead"],
@@ -685,15 +740,15 @@ def campaign_stream(
         graph_path=req.graph,
         seed_path=req.seed,
         branches=spec["branch"],
-        profile=req.profile,
+        profile=profile,
         scope_policy=policy,
     )
-    dry_run, _ = resolve_run_flags(dry_run=req.dry_run, stop_on_hitl=None, ungated=ungated)
+    dry_run, _ = resolve_run_flags(dry_run=req.dry_run, stop_on_hitl=None, ungated=effective_ungated)
     data = session.run_phase(
         spec["phase"],
         dry_run=dry_run,
-        stop_on_hitl=not ungated,
-        profile=req.profile,
+        stop_on_hitl=not effective_ungated,
+        profile=profile,
     )
     data["stream"] = req.stream.upper()
     return data
@@ -713,9 +768,12 @@ def c2_list_sessions(req: C2ListSessionsRequest) -> dict[str, Any]:
     }
 
 
-def c2_execute_assembly(req: C2ExecuteAssemblyRequest) -> dict[str, Any]:
-    from redstrike.c2 import get_c2_client
-    client = get_c2_client(req.backend, endpoint=req.endpoint)
+def c2_execute_assembly(
+    req: C2ExecuteAssemblyRequest, *, client: Any | None = None
+) -> dict[str, Any]:
+    if client is None:
+        from redstrike.c2 import get_c2_client
+        client = get_c2_client(req.backend, endpoint=req.endpoint)
     res = client.execute_assembly(req.session_id, req.assembly, req.args, timeout_seconds=req.timeout_seconds)
     return {
         "ok": res.success,
@@ -726,9 +784,10 @@ def c2_execute_assembly(req: C2ExecuteAssemblyRequest) -> dict[str, Any]:
     }
 
 
-def c2_shell(req: C2ShellRequest) -> dict[str, Any]:
-    from redstrike.c2 import get_c2_client
-    client = get_c2_client(req.backend, endpoint=req.endpoint)
+def c2_shell(req: C2ShellRequest, *, client: Any | None = None) -> dict[str, Any]:
+    if client is None:
+        from redstrike.c2 import get_c2_client
+        client = get_c2_client(req.backend, endpoint=req.endpoint)
     res = client.shell(req.session_id, req.command, timeout_seconds=req.timeout_seconds)
     return {
         "ok": res.success,
@@ -739,9 +798,10 @@ def c2_shell(req: C2ShellRequest) -> dict[str, Any]:
     }
 
 
-def c2_psexec(req: C2PsExecRequest) -> dict[str, Any]:
-    from redstrike.c2 import get_c2_client
-    client = get_c2_client(req.backend, endpoint=req.endpoint)
+def c2_psexec(req: C2PsExecRequest, *, client: Any | None = None) -> dict[str, Any]:
+    if client is None:
+        from redstrike.c2 import get_c2_client
+        client = get_c2_client(req.backend, endpoint=req.endpoint)
     res = client.psexec(req.session_id, req.target, req.service_name, req.bin_path, timeout_seconds=req.timeout_seconds)
     return {
         "ok": res.success,
@@ -915,10 +975,14 @@ def c2_stack_probe(req: C2StackProbeRequest) -> dict[str, Any]:
     )
 
 
-def c2_stack_task(req: C2StackTaskRequest) -> dict[str, Any]:
-    from redstrike.c2.stack import C2StackClient
+def c2_stack_task(
+    req: C2StackTaskRequest, *, client: Any | None = None
+) -> dict[str, Any]:
+    if client is None:
+        from redstrike.c2.stack import C2StackClient
+        client = C2StackClient(endpoint=req.endpoint)
 
-    return C2StackClient(endpoint=req.endpoint).task(
+    return client.task(
         backend=req.backend,
         session_id=req.session_id,
         command=req.command,

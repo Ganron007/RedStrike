@@ -6,6 +6,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from redstrike.api.server import create_app
+from redstrike.core.models import CommandResult
+from redstrike.core.policy import ScopePolicy
 from redstrike.mcp import server as mcp_server
 from redstrike.runtime.beachhead import Beachhead
 from redstrike.runtime.graph import load_campaign_graph, parse_phase_filter
@@ -63,6 +65,7 @@ def test_parse_phase_filter_half_phases() -> None:
 def _standalone_hitl_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("REDSTRIKE_REQUIRE_HITL", raising=False)
     monkeypatch.delenv("REDSTRIKE_UNGATED", raising=False)
+    monkeypatch.delenv("CADRE_ROOT", raising=False)
 
 
 def test_hitl_blocks_until_approved_standalone(automation_root: Path, tmp_path: Path) -> None:
@@ -103,7 +106,7 @@ def test_execute_stops_on_first_gate(automation_root: Path, tmp_path: Path) -> N
     assert summary["steps"][0]["awaiting_approval"] is True
 
 
-def test_autonomous_profile_skips_hitl(automation_root: Path, tmp_path: Path) -> None:
+def test_autonomous_profile_does_not_bypass_standalone_hitl(automation_root: Path, tmp_path: Path) -> None:
     session = CampaignSession(
         "hitl-auto",
         beachhead="windows",
@@ -115,9 +118,110 @@ def test_autonomous_profile_skips_hitl(automation_root: Path, tmp_path: Path) ->
     )
     summary = session.run_phase("6", dry_run=False, stop_on_hitl=False, include_preflight=False)
     by_id = {s["node_id"]: s for s in summary["steps"]}
+    assert by_id["DEMO-HITL"]["awaiting_approval"] is True
+    assert by_id["DEMO-HITL"]["skipped"] is True
+    assert summary["state"]["status"] == "paused"
+
+
+def test_cadre_integration_can_disable_hitl_unless_forced(
+    automation_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CADRE_ROOT", str(tmp_path / "CADRE"))
+    session = CampaignSession(
+        "hitl-cadre",
+        beachhead="windows",
+        automation_root=automation_root,
+        graph_path=DEFAULT_GRAPH,
+        ledger_root=tmp_path / "ledgers",
+        seed_path=SEED,
+        profile="autonomous",
+        scope_policy=ScopePolicy(allow_high_risk=True),
+    )
+    summary = session.run_phase("6", dry_run=False, stop_on_hitl=False, include_preflight=False)
+    by_id = {s["node_id"]: s for s in summary["steps"]}
     assert by_id["DEMO-HITL"]["awaiting_approval"] is False
     assert by_id["DEMO-HITL"]["skipped"] is False
-    assert summary["state"]["status"] != "paused"
+
+    monkeypatch.setenv("REDSTRIKE_REQUIRE_HITL", "1")
+    forced = CampaignSession(
+        "hitl-cadre-forced",
+        beachhead="windows",
+        automation_root=automation_root,
+        graph_path=DEFAULT_GRAPH,
+        ledger_root=tmp_path / "ledgers",
+        seed_path=SEED,
+        profile="autonomous",
+        scope_policy=ScopePolicy(allow_high_risk=True),
+    ).run_phase("6", dry_run=False, stop_on_hitl=False, include_preflight=False)
+    forced_steps = {s["node_id"]: s for s in forced["steps"]}
+    assert forced_steps["DEMO-HITL"]["awaiting_approval"] is True
+
+
+def test_cadre_integration_requires_high_risk_policy_when_hitl_is_disabled(
+    automation_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CADRE_ROOT", str(tmp_path / "CADRE"))
+
+    class _RecordingRunner:
+        calls = 0
+
+        def run(self, _argv, **_kwargs):
+            self.calls += 1
+            return CommandResult(
+                command=list(_argv), return_code=0, stdout="ok", stderr="", duration_seconds=0.01
+            )
+
+    runner = _RecordingRunner()
+    from redstrike.runtime import orchestrator as runtime_orchestrator
+
+    monkeypatch.setattr(runtime_orchestrator, "CommandRunner", lambda **_kwargs: runner)
+    session = CampaignSession(
+        "hitl-cadre-high-risk-policy",
+        beachhead="windows",
+        automation_root=automation_root,
+        graph_path=DEFAULT_GRAPH,
+        ledger_root=tmp_path / "ledgers",
+        seed_path=SEED,
+        node_ids="DEMO-HITL",
+        profile="autonomous",
+        scope_policy=ScopePolicy(allow_high_risk=False),
+    )
+
+    summary = session.run_phase("6", dry_run=False, stop_on_hitl=False, include_preflight=False)
+
+    assert len(summary["steps"]) == 1
+    assert summary["steps"][0]["skipped"] is True
+    assert summary["steps"][0]["awaiting_approval"] is False
+    assert "allow_high_risk=true" in summary["steps"][0]["skip_reason"]
+    assert runner.calls == 0
+
+
+def test_require_hitl_blocks_ungated_intent_before_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from redstrike.api import server as api_server
+
+    class _RecordingRunner:
+        calls = 0
+
+        def run(self, _argv):
+            self.calls += 1
+            raise AssertionError("HITL-denied command must not be dispatched")
+
+    monkeypatch.setenv("REDSTRIKE_REQUIRE_HITL", "1")
+    recording_runner = _RecordingRunner()
+    monkeypatch.setattr(api_server, "CommandRunner", lambda: recording_runner)
+    app = create_app(scope_path=str(EXAMPLES / "scope.example.yaml"), ungated=True)
+    response = TestClient(app).post(
+        "/builders/execute",
+        json={
+            "intent": "certipy.find",
+            "args": {"target": "192.0.2.7", "domain": "example.lab", "username": "operator"},
+        },
+    )
+    assert response.status_code == 403
+    assert "operator approval" in response.json()["detail"]
+    assert recording_runner.calls == 0
 
 
 def test_stage_still_requires_flag(automation_root: Path) -> None:
@@ -215,7 +319,9 @@ def test_mcp_exposes_campaign_tools(monkeypatch) -> None:
     assert mcp.tools["execute_intent"]("certipy.find", {"target": "dc01", "domain": "lab"})["path"] == "/builders/execute"
 
 
-def test_ungated_skips_hitl(automation_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ungated_flag_does_not_bypass_standalone_hitl(
+    automation_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("REDSTRIKE_UNGATED", "1")
     demo = EXAMPLES / "campaign-graph.m1.yaml"
     seed = EXAMPLES / "seed.example.json"
@@ -229,8 +335,8 @@ def test_ungated_skips_hitl(automation_root: Path, tmp_path: Path, monkeypatch: 
     )
     summary = session.run_phase("6", dry_run=False, stop_on_hitl=True, include_preflight=False)
     by_id = {s["node_id"]: s for s in summary["steps"]}
-    assert by_id["DEMO-HITL"]["awaiting_approval"] is False
-    assert summary["state"]["status"] != "paused"
+    assert by_id["DEMO-HITL"]["awaiting_approval"] is True
+    assert summary["state"]["status"] == "paused"
 
 
 def test_create_app_ungated_requires_scope() -> None:
@@ -238,8 +344,11 @@ def test_create_app_ungated_requires_scope() -> None:
         create_app(profile="lab-ungated", ungated=True)
 
 
-def test_ungated_api_execute_and_health(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cadre_integrated_ungated_api_execute_and_health(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("REDSTRIKE_UNGATED", raising=False)
+    monkeypatch.setenv("CADRE_ROOT", str(tmp_path / "CADRE"))
     scope = tmp_path / "scope.yaml"
     scope.write_text(
         "allowed_targets:\n  - 192.168.1.0/24\nallowed_domains:\n  - example.lab\n",
@@ -280,6 +389,72 @@ def test_ungated_api_execute_and_health(tmp_path: Path, monkeypatch: pytest.Monk
     )
     assert ok.status_code == 200, ok.text
     assert ok.json()["success"] is True
+
+
+def test_builder_execute_enforces_cloud_tenant_scope_before_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CADRE_ROOT", str(tmp_path / "CADRE"))
+    scope = tmp_path / "scope.yaml"
+    scope.write_text(
+        "allowed_targets: [192.0.2.0/24]\n"
+        "allowed_domains: [example.lab]\n"
+        "allowed_tenants: [contoso.onmicrosoft.com]\n",
+        encoding="utf-8",
+    )
+
+    class _RecordingRunner:
+        def __init__(self):
+            self.calls: list[list[str]] = []
+
+        def run(self, argv):
+            self.calls.append(list(argv))
+            return CommandResult(
+                command=list(argv), return_code=0, stdout="ok", stderr="", duration_seconds=0.01
+            )
+
+    from redstrike.api import server as api_server
+
+    runner = _RecordingRunner()
+    monkeypatch.setattr(api_server, "CommandRunner", lambda: runner)
+    client = TestClient(create_app(scope_path=str(scope), ungated=True))
+    payload = {
+        "intent": "entra.az_login",
+        "args": {
+            "target": "192.0.2.10",
+            "domain": "example.lab",
+            "app_id": "app-id",
+            "secret": "test-secret",
+            "tenant": "attacker.onmicrosoft.com",
+        },
+    }
+
+    denied = client.post("/builders/execute", json=payload)
+    assert denied.status_code == 403
+    assert "outside allowed scope" in denied.json()["detail"]
+    assert runner.calls == []
+
+    payload["args"]["tenant"] = "contoso.onmicrosoft.com"
+    allowed = client.post("/builders/execute", json=payload)
+    assert allowed.status_code == 200
+    assert runner.calls[-1][runner.calls[-1].index("--tenant") + 1] == "contoso.onmicrosoft.com"
+
+    # A caller cannot use an allowed metadata label to authorize a builder
+    # that silently drops the tenant and acts in the ambient Azure context.
+    prior_calls = len(runner.calls)
+    for target_key in ("tenant", "tenant_id", "tenant_name", "cloud_domain"):
+        unbound = {
+            "intent": "entra.account_show",
+            "args": {
+                "target": "192.0.2.10",
+                "domain": "example.lab",
+                target_key: "contoso.onmicrosoft.com",
+            },
+        }
+        denied_unbound = client.post("/builders/execute", json=unbound)
+        assert denied_unbound.status_code == 403
+        assert "does not accept an explicit tenant" in denied_unbound.json()["detail"]
+    assert len(runner.calls) == prior_calls
 
 
 def test_standalone_api_blocks_intent_execute() -> None:

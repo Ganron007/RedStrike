@@ -20,7 +20,7 @@
 RedStrike is an agentic assessment framework for **Active Directory, ADCS, and Hybrid Identity (Entra ID)**. It gives you two ways to run the same engine:
 
 - A **deterministic DAG engine** (`redstrike graph` / `redstrike campaign`) that executes declarative YAML attack graphs — repeatable, auditable, built for breach-and-attack simulation and hardening audits.
-- An **autonomous LLM agent** (`redstrike-mcp`, FastMCP) that plans and executes multi-hop attack paths on its own.
+- An **agent-directed LLM mode** (`redstrike-mcp`, FastMCP, or REST) where an external model chooses and chains tools across a multi-step assessment. RedStrike supplies typed intents, policy-aware campaign recommendations, scope checks, and execution; it does not bundle an LLM. The BloodHound/Neo4j compatibility route is a stub and returns HTTP 501.
 
 Both run on the same safety rails: typed command builders (`shell=False`, no shell injection), a `scope.yaml` policy that fails closed on out-of-scope targets, a tamper-evident credential ledger, and human-in-the-loop gates on high-risk steps. Post-exploitation can run directly (Kali tools + Windows over SSH) or in-memory through C2 implants — Sliver, Meridian, Mythic, Havoc, and Adaptix — via [C2Stack](https://github.com/Ganron007/C2Stack).
 
@@ -46,20 +46,20 @@ Two ways to drive the engine, two safety profiles, and two transports — all on
 
 ```
 ┌──────────────────────────────────┐    ┌──────────────────────────────────┐
-│ Deterministic DAG Engine         │    │ Autonomous LLM Agent             │
-│ redstrike graph / campaign run   │    │ FastMCP / REST API               │
-│ YAML attack graphs, repeatable   │    │ adaptive multi-hop goals,        │
-│ BAS & hardening audits           │    │ BloodHound Cypher queries        │
+│ Deterministic DAG Engine         │    │ External LLM Agent               │
+│ redstrike graph / campaign run   │    │ FastMCP / REST tools              │
+│ YAML attack graphs, repeatable   │    │ agent-directed multi-step goals, │
+│ BAS & hardening audits           │    │ campaign recommendations        │
 └─────────────────┬────────────────┘    └─────────────────┬────────────────┘
                   └───────────────────┬───────────────────┘
                                       │
                                       ▼
         ┌────────────────────────────────────────────────────────────┐
         │ SAFETY PROFILES                                            │
-        │ GATED (default): high-risk steps pause                     │
+        │ STANDALONE: high-risk steps pause                          │
         │ for operator approval (HITL)                               │
-        │ AUTONOMOUS: no pauses, strictly                            │
-        │ bounded by scope.yaml targets                              │
+        │ CADRE_ROOT integration may omit HITL                         │
+        │ REDSTRIKE_REQUIRE_HITL=1 forces it in either mode            │
         └─────────────────────────────┬──────────────────────────────┘
                                       │
                                       ▼
@@ -73,12 +73,17 @@ Two ways to drive the engine, two safety profiles, and two transports — all on
 ```
 
 ### 1. Execution Profiles
-- **`GATED` Mode (Default / Safe):** Reconnaissance, discovery, and non-intrusive checks execute freely. High-risk operations (**DCSync**, **Ticket/Certificate Forgery**, **ACL Writes**, **Forest Trusts**, **Persistence**, **Site Takeover**, **Cloud Takeover**) pause execution and wait for human operator approval (`redstrike graph approve --gate <name>`).
-- **`AUTONOMOUS` Mode (Unrestricted under Scope):** Allows AI agents (or automated pipelines) to explore and chain multi-hop paths without manual pauses, strictly enforced by `scope.yaml` IP/CIDR blocks, domain suffixes, and cooldown limits.
+- **`GATED` Mode (Default / Safe):** High-risk operations (**DCSync**, **Ticket/Certificate Forgery**, **ACL Writes**, **Forest Trusts**, **Persistence**, **Site Takeover**, **Cloud Takeover**) pause and wait for operator approval (`redstrike graph approve --gate <name>`).
+- **`AUTONOMOUS` Mode:** Allows AI agents to explore multi-hop paths under `scope.yaml`. Standalone execution still requires approval at graph HITL gates. Setting `CADRE_ROOT` opts into the CADRE-integrated profile, which disables those approval prompts unless `REDSTRIKE_REQUIRE_HITL=1` is set; gated graph nodes still require `allow_high_risk: true` in the scope policy when prompts are disabled.
+
+### Assessment Goal and Authorized Scope
+The assessment goal states what result should end the exercise. Scope states which identities, tenants, hosts, and domains the operator authorizes the tools to touch. “Run until compromise” is an objective, not an asset boundary or a safety policy; each exercise still needs a documented stopping condition and an explicit allowlist.
+
+The current scope file supports AD host/domain lists and Entra tenant/domain lists. It does not model Azure subscription, resource-group, or resource identifiers. The current guard does not safely scope Azure management-plane/resource operations; do not use those operations until the resource boundaries are represented and enforced. A tenant entry alone does not authorize every subscription or resource in Azure.
 
 ### 2. Execution Interfaces & Dual-Mode Transport
 - **Deterministic DAG Graph Engine:** Run predefined or custom YAML attack graphs with dependency tracking, condition evaluation, and fail-closed verification (`redstrike graph run --graph <file.yaml>`).
-- **Autonomous LLM Agent (FastMCP):** Connect AI coding assistants (Claude Desktop, Cursor, Cline, custom agent swarms) via FastMCP to query BloodHound graphs, request next-step recommendations, and invoke typed intent tools.
+- **Agent-Directed LLM Mode (FastMCP / REST):** Connect an external AI agent (such as Claude Desktop, Cursor, or Cline) to choose and chain scoped campaign and typed intent tools across multiple steps. Recommendations are derived from engagement state; execution remains subject to the configured scope and HITL profile. RedStrike does not bundle the model, and the BloodHound/Neo4j compatibility route remains an HTTP 501 stub.
 - **Direct Mode (Default):** Standard execution using local subprocesses or transparent OpenSSH wrapping without any external C2 dependencies.
 - **C2-Enabled Mode (`--c2`):** Routes post-exploitation tooling in-memory through active **[C2Stack](https://github.com/Ganron007/C2Stack)** implant sessions (Sliver, Meridian, Mythic, Havoc, or Adaptix), executing `.NET` binaries via CLR hosting or running commands over covert DNS TXT tunnels.
 
@@ -203,11 +208,13 @@ redstrike console --engage default                     # read-only live dashboar
 
 Tools are provided, not vendored: `redstrike check` prints per-tool install recipes and probes versions (locally, inside a container, or on the Windows beachhead), `REDSTRIKE_LINUX_CONTAINER=c2stack-kali` runs Linux tooling via `docker exec` in C2Stack's Kali workstation, `REDSTRIKE_WINDOWS_TOOLS_DIR` lets Windows intents resolve bare tool names on the target, and `redstrike stage --download` fetches **sha256-pinned** upstream releases (SharpHound/mimikatz/SharpSCCM) onto the beachhead (Rubeus upstream is source-only — `--file` with recorded hash). See `docs/SETUP.md` → *Tool provisioning*.
 
-The credential ledger is HMAC-SHA256 sealed (tamper-evident; legacy files are re-sealed on next save, `REDSTRIKE_LEDGER_UNVERIFIED=1` is the recovery override). Install the `crypto` extra and set `REDSTRIKE_LEDGER_ENCRYPT=1` for AES-256-GCM encryption at rest.
+The credential ledger is HMAC-SHA256 sealed (tamper-evident). Unsealed legacy files must be migrated explicitly with `CredentialLedger.import_legacy(...)`; `REDSTRIKE_LEDGER_UNVERIFIED=1` is a recovery override for damaged data, not normal migration. Install the `crypto` extra and set `REDSTRIKE_LEDGER_ENCRYPT=1` for AES-256-GCM encryption at rest.
 
 ### Option E: Entra ID / Hybrid Identity
 
-The bundled cloud-identity graph runs on the same engine — typed commands, scope checks, HITL gates, ledger, verification:
+The bundled cloud-identity graph covers Entra ID identity and hybrid-identity operations. It does not provide Azure subscription/resource-plane scope. `allowed_tenants` and `allowed_cloud_domains` constrain tenant-style targets only; they do not select subscriptions, resource groups, or resources.
+
+The graph runs on the same engine — typed commands, scope checks, HITL gates, ledger, verification:
 
 ```bash
 # 1. Allow your tenant in scope.yaml (cloud nodes fail closed without it):
@@ -225,9 +232,12 @@ redstrike graph run --engage tenant-a --beachhead linux --phase 1-4 \
 - Tool builders track the upstream CLIs; `redstrike check` probes installed versions and warns on drift. Cloud steps can verify against structured JSON output (`success_json`) instead of stdout markers, and harvested tokens land in the ledger as `cred_type: token` with JWT/Bearer values scrubbed from derived output.
 - Install recipes for the cloud tooling: [SETUP.md](docs/SETUP.md) → *Entra ID / hybrid tooling*.
 
-### Option F: Start Autonomous LLM FastMCP Server
+### Option F: Start the FastMCP Bridge
 
 Connect RedStrike to Claude Desktop, Cursor, or your agent swarm:
+Standalone API execution retains its HITL gates. Set `CADRE_ROOT` only when running
+inside the CADRE-integrated workflow; set `REDSTRIKE_REQUIRE_HITL=1` to force
+approval gates in that workflow as well.
 
 ```bash
 # 1. Start the RedStrike API

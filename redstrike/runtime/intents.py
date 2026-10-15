@@ -313,6 +313,24 @@ class IntentRegistry:
     def known(self) -> list[str]:
         return sorted(self._intents)
 
+    def accepted_argument_names(self, intent: str) -> frozenset[str]:
+        """Return builder parameters that can actually receive keyword args.
+
+        ``build_spec`` intentionally ignores unrelated metadata keys. Scope
+        gates must use this signature view before treating an argument as a
+        target binding, since ``**kwargs`` alone does not prove a builder uses
+        the supplied value.
+        """
+        if intent not in self._intents:
+            raise UnknownIntentError(f"unknown intent '{intent}'; known={self.known()}")
+        params = inspect.signature(self._intents[intent]).parameters.values()
+        return frozenset(
+            param.name
+            for param in params
+            if param.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+
     def build_spec(
         self,
         intent: str,

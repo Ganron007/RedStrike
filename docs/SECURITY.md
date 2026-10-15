@@ -29,6 +29,14 @@ purpose. Replace it only in a **local** copy.
 - Bind the API to `127.0.0.1` unless you have a deliberate network exposure plan.
 - Non-loopback callers must send `X-API-Key` when `--api-key` is configured.
 - FastMCP refuses remote plain `http://` API URLs; use HTTPS off-box.
+- Served C2 routes use operator-configured destinations (`C2STACK_PORTAL_URL`,
+  `REDSTRIKE_C2_MYTHIC_ENDPOINT`, or `REDSTRIKE_C2_MERIDIAN_COMMAND`) and reject
+  different endpoint values from request JSON. Do not place credentials in
+  request-supplied URLs. Local CLI `--c2-endpoint` overrides remain available.
+- API-side C2 staging paths and downloaded build outputs are disabled unless
+  `REDSTRIKE_API_C2_FILE_ROOT` names an existing operator-managed directory;
+  API file paths must resolve inside that root. This also covers local assembly
+  files uploaded through Sliver and Mythic. Inline base64 staging remains available.
 
 ## Public Release Invariants
 

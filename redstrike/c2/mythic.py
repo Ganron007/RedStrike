@@ -18,6 +18,10 @@ _POLL_INTERVAL = 3
 _AUTH_GRACE = 60
 
 
+class MythicAuthConfigurationError(RuntimeError):
+    """Mythic tasking has no configured API token or login credentials."""
+
+
 class MythicClient(BaseC2Client):
     """Client adapter for Mythic C2 via the REST webhook API.
 
@@ -64,10 +68,11 @@ class MythicClient(BaseC2Client):
         timeout_seconds: int = 60,
         command: list[str] | str | None = None,
     ) -> None:
+        self.backend = C2Backend.MYTHIC
         self.endpoint = endpoint.rstrip("/")
         self.api_key = api_key or os.environ.get("MYTHIC_API_KEY")
         self.username = username or os.environ.get("MYTHIC_USERNAME", "mythic_admin")
-        self.password = password or os.environ.get("MYTHIC_PASSWORD", "mythic")
+        self.password = password if password is not None else os.environ.get("MYTHIC_PASSWORD", "")
         self.postgres_container = postgres_container
         self.postgres_db = postgres_db
         self.postgres_user = postgres_user
@@ -80,11 +85,19 @@ class MythicClient(BaseC2Client):
         """Return a valid auth header value, authenticating if needed."""
         if self.api_key:
             return self.api_key
+        if not self.username or not self.password:
+            raise MythicAuthConfigurationError(
+                "Mythic tasking requires MYTHIC_API_KEY or MYTHIC_USERNAME and MYTHIC_PASSWORD"
+            )
         if self._jwt and time.monotonic() < self._jwt_expires:
             return self._jwt
         return self._login()
 
     def _login(self) -> str | None:
+        if not self.username or not self.password:
+            raise MythicAuthConfigurationError(
+                "Mythic login requires MYTHIC_USERNAME and MYTHIC_PASSWORD"
+            )
         body = json.dumps(
             {"username": self.username, "password": self.password}
         ).encode()
@@ -101,11 +114,14 @@ class MythicClient(BaseC2Client):
     def _auth_headers(self) -> dict[str, str]:
         headers: dict[str, str] = {"Content-Type": "application/json"}
         token = self._ensure_auth()
-        if token:
-            if self.api_key:
-                headers["apitoken"] = token
-            else:
-                headers["Authorization"] = f"Bearer {token}"
+        if not token:
+            raise MythicAuthConfigurationError(
+                "Mythic authentication failed; refusing unauthenticated tasking"
+            )
+        if self.api_key:
+            headers["apitoken"] = token
+        else:
+            headers["Authorization"] = f"Bearer {token}"
         return headers
 
     # ------------------------------------------------------------------ HTTP
@@ -132,7 +148,12 @@ class MythicClient(BaseC2Client):
         """
         import uuid
 
-        token = self._ensure_auth()
+        try:
+            token = self._ensure_auth()
+        except MythicAuthConfigurationError:
+            return None
+        if not token:
+            return None
         boundary = "----redstrike" + uuid.uuid4().hex
         crlf = "\r\n"
         body = (
@@ -257,7 +278,11 @@ class MythicClient(BaseC2Client):
         body = json.dumps(
             {"input": {"command": command, "params": params, "callback_id": callback_id}}
         ).encode()
-        return self._post("/api/v1.4/create_task_webhook", body, headers=self._auth_headers())
+        try:
+            headers = self._auth_headers()
+        except MythicAuthConfigurationError as exc:
+            return {"status": "error", "error": str(exc)}
+        return self._post("/api/v1.4/create_task_webhook", body, headers=headers)
 
     def _poll_task(self, task_id: int, timeout: int) -> CommandResult:
         """Poll the task+response tables until the task is completed."""

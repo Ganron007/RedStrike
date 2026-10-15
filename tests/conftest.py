@@ -7,6 +7,7 @@ import pytest
 def _isolate_redstrike_process_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep test environment isolated and clean across runs."""
     monkeypatch.delenv("REDSTRIKE_REQUIRE_HITL", raising=False)
+    monkeypatch.delenv("CADRE_ROOT", raising=False)
     monkeypatch.setenv("REDSTRIKE_UNGATED", "")
     monkeypatch.delenv("REDSTRIKE_UNGATED", raising=False)
     monkeypatch.delenv("REDSTRIKE_SCOPE", raising=False)

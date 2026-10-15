@@ -100,6 +100,76 @@ def _is_loopback_host(host: str | None) -> bool:
         return False
 
 
+def _trusted_c2_endpoint(backend: str, requested: str | None) -> str:
+    """Bind served API adapters to operator configuration, never request input."""
+    from redstrike.c2 import configured_c2_endpoint
+
+    # Auto-selection queries C2Stack's fleet endpoint before the backend is
+    # known, so its only trusted endpoint is the configured portal URL.
+    if backend == "auto":
+        backend = "havoc"
+    try:
+        configured = configured_c2_endpoint(backend)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if requested not in (None, ""):
+        if backend == "meridian":
+            matches = requested == configured
+        else:
+            matches = requested.rstrip("/") == configured.rstrip("/")
+        if not matches:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "C2 endpoints are server-configured; set the backend endpoint "
+                    "in the RedStrike API environment"
+                ),
+            )
+    return configured
+
+
+def _trusted_stack_endpoint(requested: str | None) -> str:
+    return _trusted_c2_endpoint("havoc", requested)
+
+
+def _api_c2_file_path(requested: str, *, must_exist: bool) -> str:
+    """Constrain API-side C2 file reads/writes to an operator-approved root."""
+    configured_root = os.environ.get("REDSTRIKE_API_C2_FILE_ROOT", "").strip()
+    if not configured_root:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Server-side C2 file paths are disabled; configure "
+                "REDSTRIKE_API_C2_FILE_ROOT or send file content directly"
+            ),
+        )
+    try:
+        root = Path(configured_root).resolve(strict=True)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503, detail="Configured C2 file root is unavailable"
+        ) from exc
+    if not root.is_dir():
+        raise HTTPException(status_code=503, detail="Configured C2 file root is not a directory")
+
+    candidate = Path(requested)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    try:
+        resolved = candidate.resolve(strict=must_exist)
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail="Requested C2 file path is unavailable") from exc
+    if resolved == root or not resolved.is_relative_to(root):
+        raise HTTPException(
+            status_code=403, detail="C2 file path must remain inside REDSTRIKE_API_C2_FILE_ROOT"
+        )
+    if must_exist and not resolved.is_file():
+        raise HTTPException(status_code=404, detail="Requested C2 staging path is not a file")
+    if not must_exist and not resolved.parent.is_dir():
+        raise HTTPException(status_code=404, detail="C2 output directory is unavailable")
+    return str(resolved)
+
+
 class _BodyTooLarge(Exception):
     """Internal marker: the streaming body guard tripped."""
 
@@ -268,6 +338,26 @@ def create_app(
                 content={"detail": f"request body exceeds {limit} bytes"},
             )
 
+    @app.middleware("http")
+    async def set_browser_security_headers(request: Request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault(
+            "Permissions-Policy",
+            "camera=(), microphone=(), geolocation=(), payment=()",
+        )
+        if request.url.path == "/ui" or request.url.path.startswith("/ui/"):
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'self'; base-uri 'self'; object-src 'none'; "
+                "frame-ancestors 'none'; form-action 'self'; script-src 'self'; "
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+                "font-src 'self' data:; connect-src 'self' http: https: ws: wss:",
+            )
+        return response
+
     @app.get("/health")
     def health() -> dict[str, object]:
         return {
@@ -386,7 +476,7 @@ def create_app(
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
         try:
-            return campaign_start(payload)
+            return campaign_start(payload, policy=policy)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -410,7 +500,9 @@ def create_app(
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
         try:
-            return campaign_run_phase(payload, ungated=bool(policy.ungated), policy=policy)
+            endpoint = _trusted_c2_endpoint(payload.c2_backend, payload.c2_endpoint)
+            run_payload = payload.model_copy(update={"c2_endpoint": endpoint})
+            return campaign_run_phase(run_payload, ungated=bool(policy.ungated), policy=policy)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -458,7 +550,9 @@ def create_app(
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
         try:
-            return campaign_teardown(payload)
+            return campaign_teardown(payload, policy=policy)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -586,29 +680,128 @@ def create_app(
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
-        return c2_list_sessions(payload)
+        endpoint = _trusted_c2_endpoint(payload.backend, payload.endpoint)
+        return c2_list_sessions(payload.model_copy(update={"endpoint": endpoint}))
 
     def _assert_c2_allowed(target: str | None = None, *, is_high_risk: bool = False) -> None:
+        if not (policy.allowed_targets or policy.allowed_domains or policy.require_scope):
+            raise HTTPException(
+                status_code=403,
+                detail="Direct C2 tasking requires an explicit target scope policy",
+            )
+        if target:
+            try:
+                policy.assert_target_in_scope(target)
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
         if is_high_risk and not policy.allow_high_risk:
             raise HTTPException(
                 status_code=403,
                 detail="High-risk C2 operation forbidden by current scope policy (allow_high_risk=false)",
             )
-        if policy.require_scope:
-            if not target:
-                raise HTTPException(
-                    status_code=403,
-                    detail="Explicit target required under require_scope policy for direct C2 tasking",
-                )
-            try:
-                policy.assert_target_in_scope(target)
-            except PermissionError as exc:
-                raise HTTPException(status_code=403, detail=str(exc)) from exc
-        elif target:
-            try:
-                policy.assert_target_in_scope(target)
-            except PermissionError as exc:
-                raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if hitl_required("autonomous" if policy.ungated else "gated", policy=policy):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Direct C2 tasking requires an explicitly ungated server profile; "
+                    "the standalone gated API cannot collect per-command HITL approval"
+                ),
+            )
+
+    def _assert_c2_session_in_scope(
+        hostname: str, *, remote_address: str | None = None
+    ) -> None:
+        """Authorize the host selected by session_id, not a caller-supplied label."""
+        candidates = [hostname, remote_address]
+        session_host = next(
+            (
+                str(candidate).strip()
+                for candidate in candidates
+                if candidate
+                and str(candidate).strip()
+                and str(candidate).strip().casefold() not in {"?", "unknown", "n/a"}
+            ),
+            "",
+        )
+        if not session_host:
+            raise HTTPException(
+                status_code=403,
+                detail="C2 session has no verifiable host identity; refusing tasking",
+            )
+        try:
+            policy.assert_target_in_scope(session_host)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    def _resolve_direct_c2_session(backend: str, session_id: str, endpoint: str | None):
+        """Return one live, backend-bound session and its verified host identity."""
+        from redstrike.c2 import get_c2_client
+
+        try:
+            client = get_c2_client(backend, endpoint=endpoint)
+            sessions = client.list_sessions()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503, detail="Unable to verify the requested C2 session"
+            ) from exc
+        if getattr(client, "last_error", None):
+            raise HTTPException(
+                status_code=503, detail="Unable to verify the requested C2 session"
+            )
+        matches = [
+            session
+            for session in sessions
+            if str(getattr(session, "id", "")) == session_id
+            and str(getattr(getattr(session, "backend", ""), "value", getattr(session, "backend", "")))
+            == backend
+            and getattr(session, "is_alive", False) is True
+        ]
+        if len(matches) != 1:
+            raise HTTPException(
+                status_code=403,
+                detail="Requested C2 session is missing, inactive, ambiguous, or belongs to another backend",
+            )
+        session = matches[0]
+        return client, str(getattr(session, "hostname", "") or ""), getattr(
+            session, "remote_address", None
+        )
+
+    def _resolve_stack_c2_session(backend: str, session_id: str, endpoint: str | None):
+        """Resolve a task session from C2Stack's unified fleet endpoint."""
+        from redstrike.c2.stack import C2StackClient
+
+        client = C2StackClient(endpoint=endpoint)
+        try:
+            fleet = client.sessions(backend=backend)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503, detail="Unable to verify the requested C2Stack session"
+            ) from exc
+        health = (fleet.get("backends") or {}).get(backend, {}) if isinstance(fleet, dict) else {}
+        if not isinstance(fleet, dict) or health.get("ok") is not True:
+            raise HTTPException(
+                status_code=503, detail="Unable to verify the requested C2Stack session"
+            )
+        sessions = fleet.get("sessions")
+        if not isinstance(sessions, list):
+            raise HTTPException(
+                status_code=503, detail="Unable to verify the requested C2Stack session"
+            )
+        matches = [
+            session
+            for session in sessions
+            if isinstance(session, dict)
+            and str(session.get("id", "")) == session_id
+            and session.get("backend") == backend
+            and session.get("is_alive") is True
+        ]
+        if len(matches) != 1:
+            raise HTTPException(
+                status_code=403,
+                detail="Requested C2Stack session is missing, inactive, or ambiguous",
+            )
+        session = matches[0]
+        return client, str(session.get("hostname") or ""), session.get("remote_address")
 
     @app.post("/c2/execute-assembly")
     def api_c2_execute_assembly(
@@ -617,8 +810,17 @@ def create_app(
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
-        _assert_c2_allowed(payload.target)
-        return c2_execute_assembly(payload)
+        _assert_c2_allowed(payload.target, is_high_risk=True)
+        endpoint = _trusted_c2_endpoint(payload.backend, payload.endpoint)
+        client, hostname, remote_address = _resolve_direct_c2_session(
+            payload.backend, payload.session_id, endpoint
+        )
+        _assert_c2_session_in_scope(hostname, remote_address=remote_address)
+        if payload.backend in {"sliver", "mythic"}:
+            payload = payload.model_copy(
+                update={"assembly": _api_c2_file_path(payload.assembly, must_exist=True)}
+            )
+        return c2_execute_assembly(payload, client=client)
 
     @app.post("/c2/shell")
     def api_c2_shell(
@@ -627,8 +829,13 @@ def create_app(
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
-        _assert_c2_allowed(payload.target)
-        return c2_shell(payload)
+        _assert_c2_allowed(payload.target, is_high_risk=True)
+        endpoint = _trusted_c2_endpoint(payload.backend, payload.endpoint)
+        client, hostname, remote_address = _resolve_direct_c2_session(
+            payload.backend, payload.session_id, endpoint
+        )
+        _assert_c2_session_in_scope(hostname, remote_address=remote_address)
+        return c2_shell(payload, client=client)
 
     @app.post("/c2/psexec")
     def api_c2_psexec(
@@ -638,7 +845,12 @@ def create_app(
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
         _assert_c2_allowed(payload.target, is_high_risk=True)
-        return c2_psexec(payload)
+        endpoint = _trusted_c2_endpoint(payload.backend, payload.endpoint)
+        client, hostname, remote_address = _resolve_direct_c2_session(
+            payload.backend, payload.session_id, endpoint
+        )
+        _assert_c2_session_in_scope(hostname, remote_address=remote_address)
+        return c2_psexec(payload, client=client)
 
     # --- C2Stack Flight Control surface (fleet, probe, builds, staging) ---
     @app.post("/c2/stack/status")
@@ -648,7 +860,8 @@ def create_app(
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
-        return c2_stack_status(payload)
+        endpoint = _trusted_stack_endpoint(payload.endpoint)
+        return c2_stack_status(payload.model_copy(update={"endpoint": endpoint}))
 
     @app.post("/c2/stack/sessions")
     def api_c2_stack_sessions(
@@ -657,7 +870,8 @@ def create_app(
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
-        return c2_stack_sessions(payload)
+        endpoint = _trusted_stack_endpoint(payload.endpoint)
+        return c2_stack_sessions(payload.model_copy(update={"endpoint": endpoint}))
 
     @app.post("/c2/stack/capabilities")
     def api_c2_stack_capabilities(
@@ -666,7 +880,8 @@ def create_app(
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
-        return c2_stack_capabilities(payload)
+        endpoint = _trusted_stack_endpoint(payload.endpoint)
+        return c2_stack_capabilities(payload.model_copy(update={"endpoint": endpoint}))
 
     @app.post("/c2/stack/catalogues")
     def api_c2_stack_catalogues(
@@ -675,7 +890,8 @@ def create_app(
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
-        return c2_stack_catalogues(payload)
+        endpoint = _trusted_stack_endpoint(payload.endpoint)
+        return c2_stack_catalogues(payload.model_copy(update={"endpoint": endpoint}))
 
     @app.post("/c2/stack/build")
     def api_c2_stack_build(
@@ -684,7 +900,16 @@ def create_app(
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
-        return c2_stack_build(payload)
+        endpoint = _trusted_stack_endpoint(payload.endpoint)
+        build_payload = payload.model_copy(update={"endpoint": endpoint})
+        writes_output = (
+            payload.backend in {"havoc", "adaptix"} and bool(payload.out)
+        ) or (payload.backend == "sliver" and payload.retrieve)
+        if writes_output:
+            requested_out = payload.out or f"sliver-{payload.kind}-{payload.arch}.exe"
+            safe_out = _api_c2_file_path(requested_out, must_exist=False)
+            build_payload = build_payload.model_copy(update={"out": safe_out})
+        return c2_stack_build(build_payload)
 
     @app.post("/c2/stack/stage")
     def api_c2_stack_stage(
@@ -693,7 +918,13 @@ def create_app(
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
-        return c2_stack_stage(payload)
+        endpoint = _trusted_stack_endpoint(payload.endpoint)
+        stage_payload = payload.model_copy(update={"endpoint": endpoint})
+        if payload.path:
+            stage_payload = stage_payload.model_copy(
+                update={"path": _api_c2_file_path(payload.path, must_exist=True)}
+            )
+        return c2_stack_stage(stage_payload)
 
     @app.post("/c2/stack/probe")
     def api_c2_stack_probe(
@@ -702,7 +933,8 @@ def create_app(
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
-        return c2_stack_probe(payload)
+        endpoint = _trusted_stack_endpoint(payload.endpoint)
+        return c2_stack_probe(payload.model_copy(update={"endpoint": endpoint}))
 
     @app.post("/c2/stack/task")
     def api_c2_stack_task(
@@ -711,8 +943,13 @@ def create_app(
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     ) -> dict[str, object]:
         _require_auth(http_request, x_api_key)
-        _assert_c2_allowed(payload.target)
-        return c2_stack_task(payload)
+        _assert_c2_allowed(payload.target, is_high_risk=True)
+        endpoint = _trusted_stack_endpoint(payload.endpoint)
+        client, hostname, remote_address = _resolve_stack_c2_session(
+            payload.backend, payload.session_id, endpoint
+        )
+        _assert_c2_session_in_scope(hostname, remote_address=remote_address)
+        return c2_stack_task(payload, client=client)
 
     # --- Phase 11 cockpit (11.1): serve the pre-built SPA when present ---
     from fastapi.staticfiles import StaticFiles
@@ -744,7 +981,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--ungated",
         action="store_true",
-        help="Lab mode: no HITL, all actions, VALIDATE allowed. Requires --scope with targets and domains.",
+        help="Lab scope profile: all actions, VALIDATE allowed. Standalone HITL remains active; requires --scope with targets and domains.",
     )
     parser.add_argument("--api-key", default=None, help="Optional API key for non-local callers")
     parser.add_argument("--host", default="127.0.0.1")

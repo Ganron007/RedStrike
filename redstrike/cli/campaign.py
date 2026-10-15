@@ -46,12 +46,12 @@ def build_parser() -> argparse.ArgumentParser:
             "--profile",
             default=None,
             choices=profile_choices(),
-            help="Execution profile: gated (HITL approval, default) or autonomous (unrestricted under scope)",
+            help="Execution profile: gated (default) or autonomous (broader scope policy); standalone HITL gates remain active",
         )
         p.add_argument(
             "--ungated",
             action="store_true",
-            help="Lab mode: no HITL, live-capable. Requires --scope with targets and domains.",
+            help="Lab scope profile: live-capable. Standalone HITL remains active; requires --scope with targets and domains.",
         )
         p.add_argument(
             "--scope",

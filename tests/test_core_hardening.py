@@ -5,13 +5,22 @@ output scrubbing, teardown persistence, reporting, and the smaller fixes."""
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from redstrike.core.models import ADRequest, CallKind, CallSpec, CommandResult, OperationResponse
+from redstrike.core.models import (
+    ADRequest,
+    C2Backend,
+    C2Session,
+    CallKind,
+    CallSpec,
+    CommandResult,
+    OperationResponse,
+)
 from redstrike.core.policy import ScopePolicy, load_scope_policy
 from redstrike.core.runner import CommandRunner, redact_argv
 from redstrike.core.secrets import extract_secrets, raw_output_requested, scrub_output
@@ -186,11 +195,71 @@ def test_ledger_legacy_file_upgrades_with_seal(tmp_path: Path) -> None:
         json.dumps({"engagement_id": "legacy-eng", "credentials": {"old": {"username": "u"}}}),
         encoding="utf-8",
     )
-    ledger = CredentialLedger("legacy-eng", root=tmp_path)
+    with pytest.raises(crypto.IntegrityError, match="import_legacy"):
+        CredentialLedger("legacy-eng", root=tmp_path)
+    ledger = CredentialLedger.import_legacy(
+        engagement / "creds.json", "legacy-eng", root=tmp_path
+    )
     assert ledger.get("old").username == "u"
     ledger.put(Credential(name="new", username="u2"))
     sealed = json.loads((engagement / "creds.json").read_text(encoding="utf-8"))
     assert sealed["integrity"]["algo"] == "hmac-sha256"
+
+
+def test_ledger_rejects_removed_seal_and_key(tmp_path: Path) -> None:
+    ledger = CredentialLedger("downgrade-eng", root=tmp_path)
+    ledger.put(Credential(name="seed", username="u", password="p"))
+    path = tmp_path / "downgrade-eng" / "creds.json"
+    envelope = json.loads(path.read_text(encoding="utf-8"))
+    envelope.pop("integrity")
+    path.write_text(json.dumps(envelope), encoding="utf-8")
+    (tmp_path / "downgrade-eng" / "key.bin").unlink()
+
+    with pytest.raises(crypto.IntegrityError, match="no integrity seal"):
+        CredentialLedger("downgrade-eng", root=tmp_path)
+
+
+def test_empty_unsealed_ledger_still_requires_explicit_recovery(tmp_path: Path) -> None:
+    engagement = tmp_path / "empty-legacy"
+    engagement.mkdir(parents=True)
+    (engagement / "creds.json").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(crypto.IntegrityError, match="import_legacy"):
+        CredentialLedger("empty-legacy", root=tmp_path)
+
+
+def test_credential_ledger_replace_failure_keeps_previous_file(tmp_path: Path, monkeypatch) -> None:
+    import redstrike.runtime.ledger as ledger_module
+
+    ledger = CredentialLedger("ledger-atomic", root=tmp_path)
+    ledger.put(Credential(name="old", username="old-user"))
+    previous = ledger.path.read_bytes()
+    ledger._creds["new"] = Credential(name="new", username="new-user")
+    real_replace = ledger_module.os.replace
+
+    def fail_ledger_replace(source, destination):
+        if Path(destination) == ledger.path:
+            raise OSError("injected ledger replace failure")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(ledger_module.os, "replace", fail_ledger_replace)
+    with pytest.raises(OSError, match="injected ledger replace failure"):
+        ledger.save()
+    assert ledger.path.read_bytes() == previous
+    assert list(ledger.dir.glob("creds.*.tmp")) == []
+
+
+def test_stale_credential_writers_merge_disjoint_updates_and_reject_conflicts(tmp_path: Path) -> None:
+    first = CredentialLedger("concurrent-ledger", root=tmp_path)
+    second = CredentialLedger("concurrent-ledger", root=tmp_path)
+    first.put(Credential(name="first", username="one"))
+    second.put(Credential(name="second", username="two"))
+    assert CredentialLedger("concurrent-ledger", root=tmp_path).names() == ["first", "second"]
+
+    conflicting_a = CredentialLedger("same-name-ledger", root=tmp_path)
+    conflicting_b = CredentialLedger("same-name-ledger", root=tmp_path)
+    conflicting_a.put(Credential(name="admin", username="one"))
+    with pytest.raises(RuntimeError, match="concurrent credential update conflict"):
+        conflicting_b.put(Credential(name="admin", username="two"))
 
 
 @pytest.mark.skipif(not crypto.encryption_available(), reason="cryptography not installed")
@@ -213,6 +282,116 @@ def test_explicit_approvals_are_audited(tmp_path: Path) -> None:
     assert reloaded.approvals and reloaded.approvals[-1]["gate"] == "dcsync"
     assert "approved by operator" in reloaded.approvals[-1]["note"]
     assert reloaded.approvals[-1]["ts"]
+    journal = tmp_path / "audit-eng" / "approvals.jsonl"
+    event = json.loads(journal.read_text(encoding="utf-8").splitlines()[0])
+    assert event["sequence"] == 1
+    assert event["event_id"]
+    assert event["seal"]["algo"] == "hmac-sha256"
+
+
+def test_approval_journal_recovers_when_state_replace_fails(tmp_path: Path, monkeypatch) -> None:
+    from redstrike.runtime import hitl
+
+    store = EngagementStore("approval-recovery", root=tmp_path)
+    state = store.get_or_create()
+    state.approve("dcsync", note="first approval")
+    store.save(state)
+    state = store.load()
+    state.approve("ticket", note="second approval")
+    real_replace = hitl.os.replace
+
+    def fail_state_replace(source, destination):
+        if Path(destination) == store.path:
+            raise OSError("injected state replace failure")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(hitl.os, "replace", fail_state_replace)
+    with pytest.raises(OSError, match="injected"):
+        store.save(state)
+    monkeypatch.setattr(hitl.os, "replace", real_replace)
+
+    recovered = store.load()
+    assert recovered is not None
+    assert set(recovered.approved_gates) == {"dcsync", "ticket"}
+    assert {item["note"] for item in recovered.approvals} == {"first approval", "second approval"}
+
+
+def test_approval_journal_tampering_fails_closed(tmp_path: Path) -> None:
+    from redstrike.runtime.crypto import IntegrityError
+
+    store = EngagementStore("approval-tamper", root=tmp_path)
+    state = store.get_or_create()
+    state.approve("dcsync", note="signed approval")
+    store.save(state)
+    journal = store.approvals_path.read_text(encoding="utf-8")
+    store.approvals_path.write_text(journal.replace("signed approval", "forged approval"), encoding="utf-8")
+
+    with pytest.raises(IntegrityError, match="verification failed"):
+        store.load()
+
+
+def test_approval_journal_detects_removed_committed_tail(tmp_path: Path) -> None:
+    from redstrike.runtime.crypto import IntegrityError
+
+    store = EngagementStore("approval-truncate", root=tmp_path)
+    state = store.get_or_create()
+    state.approve("dcsync", note="first approval")
+    store.save(state)
+    state = store.load()
+    state.approve("ticket", note="second approval")
+    store.save(state)
+    journal_lines = store.approvals_path.read_text(encoding="utf-8").splitlines()
+    store.approvals_path.write_text(journal_lines[0] + "\n", encoding="utf-8")
+
+    with pytest.raises(IntegrityError, match="committed state checkpoint"):
+        store.load()
+
+
+def test_engagement_store_replace_failure_keeps_previous_state(tmp_path: Path, monkeypatch) -> None:
+    from redstrike.runtime import hitl
+
+    store = EngagementStore("atomic-eng", root=tmp_path)
+    original = store.get_or_create()
+    original.notes = "committed"
+    store.save(original)
+    expected = json.loads(store.path.read_text(encoding="utf-8"))
+
+    updated = store.load()
+    updated.notes = "partial update"
+    real_replace = hitl.os.replace
+
+    def fail_state_replace(source, destination):
+        if Path(destination) == store.path:
+            raise OSError("injected state replace failure")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(hitl.os, "replace", fail_state_replace)
+    with pytest.raises(OSError, match="injected"):
+        store.save(updated)
+    assert json.loads(store.path.read_text(encoding="utf-8")) == expected
+
+
+def test_stale_engagement_writers_preserve_both_approval_events(tmp_path: Path) -> None:
+    first_store = EngagementStore("concurrent-state", root=tmp_path)
+    first_store.get_or_create()
+    second_store = EngagementStore("concurrent-state", root=tmp_path)
+    first = first_store.load()
+    second = second_store.load()
+    first.approve("dcsync", note="first operator")
+    second.approve("ticket", note="second operator")
+    first_store.save(first)
+    second_store.save(second)
+
+    merged = EngagementStore("concurrent-state", root=tmp_path).load()
+    assert set(merged.approved_gates) == {"dcsync", "ticket"}
+    assert {approval["note"] for approval in merged.approvals} >= {
+        "first operator", "second operator"
+    }
+    events = [
+        json.loads(line)
+        for line in (tmp_path / "concurrent-state" / "approvals.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert {event["approval"]["note"] for event in events} == {"first operator", "second operator"}
 
 
 # ---------------------------------------------------------------------------
@@ -247,6 +426,19 @@ def test_scrub_output_masks_secrets(monkeypatch) -> None:
     monkeypatch.setenv("REDSTRIKE_RAW_OUTPUT", "1")
     assert raw_output_requested() is True
     assert scrub_output(KERBEROAST_OUTPUT) == KERBEROAST_OUTPUT
+
+
+def test_scrub_output_masks_both_secretsdump_hashes(monkeypatch) -> None:
+    monkeypatch.delenv("REDSTRIKE_RAW_OUTPUT", raising=False)
+    lm_hash = "0123456789abcdef0123456789abcdef"
+    nt_hash = "fedcba9876543210fedcba9876543210"
+    text = f"CORP\\operator:1105:{lm_hash}:{nt_hash}:::\n"
+
+    scrubbed = scrub_output(text)
+
+    assert lm_hash not in scrubbed
+    assert nt_hash not in scrubbed
+    assert scrubbed == "CORP\\operator:1105:[REDACTED:ntlm]:[REDACTED:ntlm]:::\n"
 
 
 def test_redact_argv_covers_more_secret_flags() -> None:
@@ -638,6 +830,155 @@ def test_service_persists_evidence_and_findings(tmp_path: Path, monkeypatch) -> 
     assert "$krb5tgs$" in raw["evidence"][0]["raw_output"]
 
 
+def test_stale_evidence_stores_merge_findings_and_failed_replace_preserves_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from redstrike.core.models import Finding
+    from redstrike.runtime import evidence_store as evidence_module
+    from redstrike.runtime.evidence_store import EvidenceStore
+
+    first = EvidenceStore("concurrent-evidence", root=tmp_path)
+    second = EvidenceStore("concurrent-evidence", root=tmp_path)
+    first.record(findings=[Finding(id="finding-a", title="A", risk="high", target="host-a", summary="one")])
+    second.record(findings=[Finding(id="finding-b", title="B", risk="medium", target="host-b", summary="two")])
+    persisted = EvidenceStore("concurrent-evidence", root=tmp_path).findings()
+    assert {finding.id for finding in persisted} == {"finding-a", "finding-b"}
+
+    path = first.findings_path
+    previous = path.read_bytes()
+    real_replace = evidence_module.os.replace
+
+    def fail_findings_replace(source, destination):
+        if Path(destination) == path:
+            raise OSError("injected findings replace failure")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(evidence_module.os, "replace", fail_findings_replace)
+    with pytest.raises(OSError, match="injected findings replace failure"):
+        first.record(findings=[Finding(id="finding-c", title="C", risk="low", target="host-c", summary="three")])
+    assert path.read_bytes() == previous
+    assert list(path.parent.glob("findings.*.tmp")) == []
+
+
+def test_engagement_transaction_recovers_all_store_files_after_interrupted_commit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from redstrike.core.models import EvidenceRecord, Finding
+    from redstrike.runtime import filelock
+    from redstrike.runtime.evidence_store import EvidenceStore
+    from redstrike.runtime.filelock import EngagementFileLock, EngagementTransaction
+
+    engagement = tmp_path / "transaction-eng"
+    store = EngagementStore("transaction-eng", root=tmp_path)
+    ledger = CredentialLedger("transaction-eng", root=tmp_path)
+    evidence = EvidenceStore("transaction-eng", root=tmp_path)
+    state = store.get_or_create()
+    ledger.put(Credential(name="old", username="operator"))
+    evidence.record(
+        evidence=EvidenceRecord(
+            technique="old",
+            target="host",
+            tool="test",
+            command=[],
+            raw_output="old evidence",
+        ),
+        findings=[Finding(id="old-finding", title="Old", risk="low", target="host", summary="old")],
+    )
+    queue = TeardownQueue()
+    queue.register("old", "host", ["undo-old"], "old cleanup")
+    save_queue(engagement / "teardown.json", queue)
+    old_evidence = evidence.evidence_path.read_bytes()
+    replace_file = filelock._replace_file
+
+    def interrupted_replace(directory, name, payload):
+        if name == "findings.json":
+            raise OSError("simulated crash during multi-file commit")
+        if name == "evidence.jsonl" and payload == old_evidence:
+            raise OSError("simulated crash during rollback")
+        return replace_file(directory, name, payload)
+
+    state.completed_nodes["verified-node"] = {"verified_at": "now", "phase": "1"}
+    queue.register("new", "host", ["undo-new"], "new cleanup")
+    with monkeypatch.context() as patcher:
+        patcher.setattr(filelock, "_replace_file", interrupted_replace)
+        with pytest.raises(OSError, match="simulated crash"), EngagementTransaction(engagement):
+            store.save(state)
+            ledger.put(Credential(name="new", username="operator"))
+            evidence.record(
+                evidence=EvidenceRecord(
+                    technique="new",
+                    target="host",
+                    tool="test",
+                    command=[],
+                    raw_output="new evidence",
+                ),
+                findings=[
+                    Finding(
+                        id="new-finding",
+                        title="New",
+                        risk="medium",
+                        target="host",
+                        summary="new",
+                    )
+                ],
+            )
+            save_queue(engagement / "teardown.json", queue)
+
+    assert (engagement / ".transaction.json").is_file()
+    # Every store reader takes this lock, which replays the durable intent before
+    # exposing any of the per-file snapshots to the caller.
+    with EngagementFileLock(engagement):
+        pass
+    assert not (engagement / ".transaction.json").exists()
+    assert "verified-node" in store.load().completed_nodes
+    assert CredentialLedger("transaction-eng", root=tmp_path).names() == ["new", "old"]
+    recovered_evidence = EvidenceStore("transaction-eng", root=tmp_path)
+    assert {item.technique for item in recovered_evidence.evidence()} == {"old", "new"}
+    assert {item.id for item in recovered_evidence.findings()} == {
+        "old-finding",
+        "new-finding",
+    }
+    assert {item.name for item in load_queue(engagement / "teardown.json").all_actions} == {
+        "old",
+        "new",
+    }
+
+
+def test_engagement_transaction_discards_uncommitted_buffers(tmp_path: Path) -> None:
+    from redstrike.runtime.filelock import EngagementTransaction, atomic_write
+
+    directory = tmp_path / "aborted-eng"
+    with pytest.raises(ValueError, match="abort before commit"), EngagementTransaction(directory):
+        atomic_write(directory / "state.json", '{"status":"new"}\n')
+        raise ValueError("abort before commit")
+    assert not (directory / "state.json").exists()
+    assert not (directory / ".transaction.json").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits are not Windows ACLs")
+def test_evidence_store_uses_private_posix_permissions(tmp_path: Path) -> None:
+    import stat
+
+    from redstrike.core.models import EvidenceRecord, Finding
+    from redstrike.runtime.evidence_store import EvidenceStore
+
+    store = EvidenceStore("private-evidence", root=tmp_path)
+    store.record(
+        evidence=EvidenceRecord(
+            technique="password-policy",
+            target="dc01.example.test",
+            tool="test",
+            command=["query"],
+            raw_output="potentially-sensitive output",
+        ),
+        findings=[Finding(id="private-finding", title="Finding", risk="high", target="dc01", summary="detail")],
+    )
+
+    assert stat.S_IMODE(store.dir.stat().st_mode) == 0o700
+    for path in (store.dir / ".lock", store.evidence_path, store.findings_path):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 def test_service_without_engagement_id_persists_nothing(tmp_path: Path, monkeypatch) -> None:
     from redstrike.ad.service import ActiveDirectoryAssessmentService
 
@@ -774,14 +1115,15 @@ def test_direct_c2_route_enforces_scope_and_risk(tmp_path: Path) -> None:
     )
     assert res_out.status_code == 403
 
-    # 2. Targetless remote command rejected under require_scope
+    # 2. A targetless remote command still cannot pass this policy's
+    #    high-risk denial. Live-session host scope is checked after this gate.
     res_targetless = client.post(
         "/c2/shell",
         json={"session_id": "sess-1", "command": "whoami"},
         headers={"X-API-Key": "secret-key"},
     )
     assert res_targetless.status_code == 403
-    assert "Explicit target required" in res_targetless.json()["detail"]
+    assert "High-risk C2 operation forbidden" in res_targetless.json()["detail"]
 
     # 3. High risk operation rejected when allow_high_risk is False even if target in scope
     res_high_risk = client.post(
@@ -791,6 +1133,603 @@ def test_direct_c2_route_enforces_scope_and_risk(tmp_path: Path) -> None:
     )
     assert res_high_risk.status_code == 403
     assert "High-risk C2 operation forbidden" in res_high_risk.json()["detail"]
+
+
+def test_gated_server_blocks_in_scope_c2_dispatch(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from redstrike.api import server
+
+    scope = tmp_path / "scope.yaml"
+    scope.write_text(
+        'allowed_targets: ["192.0.2.0/24"]\nallowed_domains: ["corp.local"]\n'
+        "require_scope: true\nallow_high_risk: true\n",
+        encoding="utf-8",
+    )
+    dispatched = []
+    monkeypatch.setattr(server, "c2_shell", lambda req: dispatched.append(req) or {"ok": True})
+    client = TestClient(server.create_app(scope_path=str(scope), api_key="secret-key"))
+    response = client.post(
+        "/c2/shell",
+        json={"session_id": "sess-1", "command": "whoami", "target": "192.0.2.10"},
+        headers={"X-API-Key": "secret-key"},
+    )
+    assert response.status_code == 403
+    assert "explicitly ungated" in response.json()["detail"]
+    assert dispatched == []
+
+
+def test_c2_shell_requires_high_risk_policy_in_cadre_integration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from redstrike.api import server
+
+    monkeypatch.setenv("CADRE_ROOT", str(tmp_path / "CADRE"))
+    scope = tmp_path / "scope.yaml"
+    scope.write_text(
+        'allowed_targets: ["192.0.2.0/24"]\nallowed_domains: ["corp.local"]\n'
+        "require_scope: true\nallow_high_risk: false\n",
+        encoding="utf-8",
+    )
+    dispatched = []
+    monkeypatch.setattr(server, "c2_shell", lambda req: dispatched.append(req) or {"ok": True})
+    client = TestClient(server.create_app(scope_path=str(scope)))
+    response = client.post(
+        "/c2/shell",
+        json={"session_id": "sess-1", "command": "whoami", "target": "192.0.2.10"},
+    )
+    assert response.status_code == 403
+    assert "High-risk C2 operation forbidden" in response.json()["detail"]
+    assert dispatched == []
+
+
+def test_ungated_server_requires_scope_before_c2_dispatch(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from redstrike.api import server
+
+    monkeypatch.setenv("CADRE_ROOT", str(tmp_path / "CADRE"))
+    scope = tmp_path / "scope.yaml"
+    scope.write_text(
+        'allowed_targets: ["192.0.2.0/24"]\nallowed_domains: ["corp.local"]\n',
+        encoding="utf-8",
+    )
+    dispatched = []
+    c2_client = _FakeScopedC2Client(
+        [C2Session(
+            id="sess-1", backend=C2Backend.SLIVER,
+            hostname="dc01.corp.local", username="operator",
+        )],
+        dispatched,
+    )
+    monkeypatch.setattr("redstrike.c2.get_c2_client", lambda *_args, **_kwargs: c2_client)
+    client = TestClient(server.create_app(scope_path=str(scope), ungated=True))
+    response = client.post(
+        "/c2/shell",
+        json={"session_id": "sess-1", "command": "whoami", "target": "192.0.2.10"},
+    )
+    assert response.status_code == 200
+    assert len(dispatched) == 1
+    out_of_scope = client.post(
+        "/c2/shell",
+        json={"session_id": "sess-1", "command": "whoami", "target": "192.0.3.10"},
+    )
+    assert out_of_scope.status_code == 403
+    assert len(dispatched) == 1
+
+
+class _FakeScopedC2Client:
+    def __init__(self, sessions, dispatched):
+        self.sessions = sessions
+        self.dispatched = dispatched
+        self.last_error = None
+
+    def list_sessions(self):
+        return self.sessions
+
+    def shell(self, session_id, command, timeout_seconds=60):
+        self.dispatched.append((session_id, command))
+        return CommandResult(
+            command=["c2:fake", session_id, command],
+            return_code=0,
+            stdout="ok",
+            stderr="",
+            duration_seconds=0.01,
+        )
+
+
+def test_direct_c2_binds_authorization_to_live_session_host(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from redstrike.api import server
+
+    monkeypatch.setenv("CADRE_ROOT", str(tmp_path / "CADRE"))
+    scope = tmp_path / "scope.yaml"
+    scope.write_text(
+        'allowed_targets: ["192.0.2.0/24"]\nallowed_domains: ["corp.local"]\n',
+        encoding="utf-8",
+    )
+    dispatched = []
+    fake = _FakeScopedC2Client(
+        [C2Session(
+            id="sess-1", backend=C2Backend.SLIVER,
+            hostname="host.outside.example", username="operator",
+        )],
+        dispatched,
+    )
+    monkeypatch.setattr("redstrike.c2.get_c2_client", lambda *_args, **_kwargs: fake)
+    client = TestClient(server.create_app(scope_path=str(scope), ungated=True))
+
+    denied = client.post(
+        "/c2/shell",
+        json={
+            "session_id": "sess-1",
+            "command": "whoami",
+            "target": "192.0.2.10",
+        },
+    )
+    assert denied.status_code == 403
+    assert "outside allowed scope" in denied.json()["detail"]
+    assert dispatched == []
+
+    # A session hostname covered by allowed_domains remains taskable without
+    # duplicating a caller-controlled target field (the MCP client contract).
+    fake.sessions = [C2Session(
+        id="sess-1", backend=C2Backend.SLIVER,
+        hostname="dc01.corp.local", username="operator",
+    )]
+    allowed = client.post(
+        "/c2/shell", json={"session_id": "sess-1", "command": "whoami"}
+    )
+    assert allowed.status_code == 200
+    assert allowed.json()["ok"] is True
+    assert dispatched == [("sess-1", "whoami")]
+
+
+def test_campaign_c2_scope_uses_selected_session_host(
+    tmp_path: Path, automation_root: Path
+) -> None:
+    graph = tmp_path / "c2-session.yaml"
+    graph.write_text(
+        "version: 1\nname: session-scope\nnodes:\n"
+        "  - id: C2SCOPE\n"
+        "    phase: 1\n"
+        "    path: c2_implant\n"
+        "    beachheads: [session]\n"
+        "    title: scoped C2 command\n"
+        "    intent: c2.sliver.shell\n"
+        "    intent_args: {session_id: selected-session, command: whoami}\n"
+        "    targets: [192.0.2.10]\n",
+        encoding="utf-8",
+    )
+    policy = ScopePolicy(
+        allowed_targets=["192.0.2.0/24"],
+        allowed_domains=["corp.local"],
+        allow_high_risk=True,
+    )
+    dispatched = []
+    fake = _FakeScopedC2Client(
+        [C2Session(
+            id="selected-session", backend=C2Backend.SLIVER,
+            hostname="host.outside.example", username="operator",
+        )],
+        dispatched,
+    )
+    orch = CampaignOrchestrator(
+        engagement_id="session-scope-outside",
+        beachhead=Beachhead.SESSION,
+        automation_root=automation_root,
+        graph_path=graph,
+        ledger_root=tmp_path / "ledgers",
+        scope_policy=policy,
+        runner=CommandRunner(c2_client=fake),
+        c2_enabled=True,
+        c2_backend=C2Backend.SLIVER,
+    )
+
+    blocked = orch.run("1", dry_run=False, stop_on_hitl=False)
+    assert blocked[0].skipped is True
+    assert "outside allowed scope" in (blocked[0].skip_reason or "")
+    assert dispatched == []
+
+    in_scope_client = _FakeScopedC2Client(
+        [C2Session(
+            id="selected-session", backend=C2Backend.SLIVER,
+            hostname="dc01.corp.local", username="operator",
+        )],
+        dispatched,
+    )
+    in_scope = CampaignOrchestrator(
+        engagement_id="session-scope-inside",
+        beachhead=Beachhead.SESSION,
+        automation_root=automation_root,
+        graph_path=graph,
+        ledger_root=tmp_path / "ledgers",
+        scope_policy=policy,
+        runner=CommandRunner(c2_client=in_scope_client),
+        c2_enabled=True,
+        c2_backend=C2Backend.SLIVER,
+    )
+    allowed = in_scope.run("1", dry_run=False, stop_on_hitl=False)
+    assert allowed[0].skipped is False
+    assert dispatched == [("selected-session", "whoami")]
+
+
+def test_direct_c2_stack_binds_scope_to_session_host(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from redstrike.api import server
+
+    monkeypatch.setenv("CADRE_ROOT", str(tmp_path / "CADRE"))
+    scope = tmp_path / "scope.yaml"
+    scope.write_text(
+        'allowed_targets: ["192.0.2.0/24"]\nallowed_domains: ["corp.local"]\n',
+        encoding="utf-8",
+    )
+
+    class FakeStackClient:
+        def __init__(self, endpoint=None):
+            self.dispatched = []
+
+        def sessions(self, backend=None):
+            return {
+                "sessions": [{
+                    "id": "agent-1", "backend": backend,
+                    "hostname": "host.outside.example", "is_alive": True,
+                }],
+                "backends": {backend: {"ok": True}},
+            }
+
+        def task(self, **kwargs):
+            self.dispatched.append(kwargs)
+            return {"ok": True, "task_id": "task-1"}
+
+    instances = []
+
+    def create_stack_client(endpoint=None):
+        instance = FakeStackClient(endpoint)
+        instances.append(instance)
+        return instance
+
+    monkeypatch.setattr("redstrike.c2.stack.C2StackClient", create_stack_client)
+    client = TestClient(server.create_app(scope_path=str(scope), ungated=True))
+    denied = client.post(
+        "/c2/stack/task",
+        json={
+            "backend": "havoc",
+            "session_id": "agent-1",
+            "command": "whoami",
+            "target": "192.0.2.10",
+        },
+    )
+    assert denied.status_code == 403
+    assert "outside allowed scope" in denied.json()["detail"]
+    assert instances[0].dispatched == []
+
+
+def test_c2_api_routes_only_use_operator_configured_endpoints(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from redstrike.api import server
+
+    monkeypatch.setenv(
+        "REDSTRIKE_C2_MERIDIAN_COMMAND",
+        "docker exec -i c2stack-meridian-1 meridian",
+    )
+    monkeypatch.setenv("C2STACK_PORTAL_URL", "https://portal.operator.test/")
+    direct_calls = []
+    stack_calls = []
+
+    class FakeDirectClient:
+        last_error = None
+
+        def list_sessions(self):
+            return []
+
+    monkeypatch.setattr(
+        "redstrike.c2.get_c2_client",
+        lambda backend, endpoint=None: direct_calls.append((backend, endpoint)) or FakeDirectClient(),
+    )
+    monkeypatch.setattr(
+        server,
+        "c2_stack_status",
+        lambda payload: stack_calls.append(payload.endpoint) or {"ok": True},
+    )
+    client = TestClient(server.create_app())
+
+    # A Meridian endpoint is an argv string; request input cannot pick a local
+    # executable, even on the read-only session-discovery route.
+    rejected_command = client.post(
+        "/c2/sessions",
+        json={"backend": "meridian", "endpoint": "python -c print(owned)"},
+    )
+    assert rejected_command.status_code == 403
+    assert direct_calls == []
+
+    # A portal override also cannot redirect server requests or credentials.
+    rejected_portal = client.post(
+        "/c2/stack/status", json={"endpoint": "https://attacker.example"}
+    )
+    assert rejected_portal.status_code == 403
+    assert stack_calls == []
+
+    # The documented whitespace-containing Meridian command remains valid
+    # when it exactly matches operator startup configuration.
+    configured_meridian = "docker exec -i c2stack-meridian-1 meridian"
+    allowed_sessions = client.post(
+        "/c2/sessions",
+        json={"backend": "meridian", "endpoint": configured_meridian},
+    )
+    assert allowed_sessions.status_code == 200
+    assert direct_calls == [("meridian", configured_meridian)]
+
+    # A trailing slash is normalized, but the configured URL remains the only
+    # portal the route can contact.
+    allowed_status = client.post(
+        "/c2/stack/status", json={"endpoint": "https://portal.operator.test"}
+    )
+    assert allowed_status.status_code == 200
+    assert stack_calls == ["https://portal.operator.test/"]
+
+
+def test_campaign_api_rejects_endpoint_override_before_campaign_start(
+    monkeypatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from redstrike.api import server
+
+    calls = []
+    monkeypatch.setattr(
+        server,
+        "campaign_run_phase",
+        lambda payload, **kwargs: calls.append(payload) or {"ok": True},
+    )
+    client = TestClient(server.create_app())
+    response = client.post(
+        "/campaign/run_phase",
+        json={
+            "engagement_id": "endpoint-guard",
+            "dry_run": True,
+            "c2_enabled": True,
+            "c2_backend": "meridian",
+            "c2_endpoint": "python -c print(owned)",
+        },
+    )
+    assert response.status_code == 403
+    assert calls == []
+
+    # The same trust boundary applies when C2 was not pre-enabled on the
+    # campaign request: a graph can still contain an explicit C2 intent.
+    response = client.post(
+        "/campaign/run_phase",
+        json={
+            "engagement_id": "endpoint-guard-graph-c2",
+            "dry_run": True,
+            "c2_enabled": False,
+            "beachhead": "windows",
+            "c2_backend": "mythic",
+            "c2_endpoint": "https://attacker.example",
+        },
+    )
+    assert response.status_code == 403
+    assert calls == []
+
+
+def test_direct_mythic_assembly_path_is_confined_to_api_file_root(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from redstrike.api import server
+    from redstrike.core.models import C2Backend, C2Session, CommandResult
+
+    monkeypatch.setenv("CADRE_ROOT", str(tmp_path / "CADRE"))
+    scope = tmp_path / "scope.yaml"
+    scope.write_text(
+        'allowed_targets: ["host.scope.test"]\n'
+        'allowed_domains: ["scope.test"]\n'
+        'allow_high_risk: true\n'
+        'ungated: true\n',
+        encoding="utf-8",
+    )
+    assembly_root = tmp_path / "assemblies"
+    assembly_root.mkdir()
+    allowed_assembly = assembly_root / "Rubeus.exe"
+    allowed_assembly.write_bytes(b"assembly")
+    outside_assembly = tmp_path / "outside.exe"
+    outside_assembly.write_bytes(b"outside")
+
+    class FakeMythicClient:
+        backend = C2Backend.MYTHIC
+        last_error = None
+
+        def __init__(self):
+            self.assemblies = []
+
+        def list_sessions(self):
+            return [
+                C2Session(
+                    id="callback-7",
+                    backend=C2Backend.MYTHIC,
+                    hostname="host.scope.test",
+                    username="operator",
+                )
+            ]
+
+        def execute_assembly(self, session_id, assembly, args, timeout_seconds=120):
+            self.assemblies.append(assembly)
+            return CommandResult(
+                command=["mythic", session_id, assembly],
+                return_code=0,
+                stdout="queued",
+                stderr="",
+                duration_seconds=0.01,
+            )
+
+    fake = FakeMythicClient()
+    monkeypatch.setattr("redstrike.c2.get_c2_client", lambda *_args, **_kwargs: fake)
+    monkeypatch.delenv("REDSTRIKE_API_C2_FILE_ROOT", raising=False)
+    client = TestClient(server.create_app(scope_path=str(scope), ungated=True))
+
+    denied = client.post(
+        "/c2/execute-assembly",
+        json={
+            "backend": "mythic",
+            "session_id": "callback-7",
+            "assembly": str(outside_assembly),
+            "target": "host.scope.test",
+        },
+    )
+    assert denied.status_code == 403
+    assert fake.assemblies == []
+
+    monkeypatch.setenv("REDSTRIKE_API_C2_FILE_ROOT", str(assembly_root))
+    allowed = client.post(
+        "/c2/execute-assembly",
+        json={
+            "backend": "mythic",
+            "session_id": "callback-7",
+            "assembly": "Rubeus.exe",
+            "target": "host.scope.test",
+        },
+    )
+    assert allowed.status_code == 200
+    assert fake.assemblies == [str(allowed_assembly.resolve())]
+
+
+def test_cloud_only_policy_does_not_authorize_graph_host_targets(tmp_path: Path) -> None:
+    from redstrike.runtime.beachhead import Beachhead
+
+    graph = tmp_path / "cloud-only-scope.yaml"
+    graph.write_text(
+        "version: 1\nname: cloud-only-scope\nnodes:\n"
+        "  - id: TARGET-AS-HOST\n"
+        "    phase: 1\n"
+        "    path: linux\n"
+        "    beachheads: [linux]\n"
+        "    title: unclassified target\n"
+        "    script: echo should-not-run\n"
+        "    targets: [attacker.onmicrosoft.com]\n",
+        encoding="utf-8",
+    )
+    orch = CampaignOrchestrator(
+        engagement_id="cloud-only-targets",
+        beachhead=Beachhead.LINUX,
+        automation_root=tmp_path,
+        graph_path=graph,
+        ledger_root=tmp_path / "ledgers",
+        scope_policy=ScopePolicy(allowed_tenants=["contoso.onmicrosoft.com"]),
+    )
+
+    reason = orch._scope_block_reason(orch.graph.nodes[0])
+    assert reason is not None
+    assert "allowed_targets" in reason
+
+
+def test_campaign_dry_run_does_not_resolve_c2_sessions(
+    tmp_path: Path,
+) -> None:
+    from redstrike.runtime.beachhead import Beachhead
+
+    graph = tmp_path / "c2-preview.yaml"
+    graph.write_text(
+        "version: 1\nname: c2-preview\nnodes:\n"
+        "  - id: PREVIEW-C2\n"
+        "    phase: 1\n"
+        "    path: c2_implant\n"
+        "    beachheads: [session]\n"
+        "    title: C2 preview\n"
+        "    intent: c2.meridian.shell\n"
+        "    intent_args: {command: whoami}\n",
+        encoding="utf-8",
+    )
+
+    class SessionLookupSpy:
+        calls = 0
+
+        def list_sessions(self):
+            self.calls += 1
+            raise AssertionError("dry-run must not query a C2 adapter")
+
+    lookup = SessionLookupSpy()
+    orch = CampaignOrchestrator(
+        engagement_id="c2-preview-no-lookup",
+        beachhead=Beachhead.SESSION,
+        automation_root=tmp_path,
+        graph_path=graph,
+        ledger_root=tmp_path / "ledgers",
+        runner=CommandRunner(c2_client=lookup),
+        c2_enabled=True,
+        c2_backend=C2Backend.MERIDIAN,
+    )
+    results = orch.run("1", dry_run=True, stop_on_hitl=True)
+    assert results
+    assert lookup.calls == 0
+
+
+def test_api_c2_file_paths_are_confined_to_configured_root(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from redstrike.api import server
+
+    monkeypatch.setenv("C2STACK_PORTAL_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("REDSTRIKE_API_C2_FILE_ROOT", raising=False)
+    stage_calls = []
+    build_calls = []
+    monkeypatch.setattr(
+        server,
+        "c2_stack_stage",
+        lambda payload: stage_calls.append((payload.path, payload.content_b64)) or {"ok": True},
+    )
+    monkeypatch.setattr(
+        server,
+        "c2_stack_build",
+        lambda payload: build_calls.append(payload.out) or {"ok": True},
+    )
+    client = TestClient(server.create_app())
+
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"sensitive")
+    denied_stage = client.post("/c2/stack/stage", json={"path": str(outside)})
+    assert denied_stage.status_code == 403
+    assert stage_calls == []
+
+    # Inline content does not ask the API server to read a local file.
+    inline_stage = client.post(
+        "/c2/stack/stage", json={"content_b64": "cGF5bG9hZA==", "filename": "payload.bin"}
+    )
+    assert inline_stage.status_code == 200
+    assert stage_calls == [(None, "cGF5bG9hZA==")]
+
+    root = tmp_path / "allowed-files"
+    root.mkdir()
+    staged_file = root / "payload.bin"
+    staged_file.write_bytes(b"payload")
+    monkeypatch.setenv("REDSTRIKE_API_C2_FILE_ROOT", str(root))
+    allowed_stage = client.post("/c2/stack/stage", json={"path": "payload.bin"})
+    assert allowed_stage.status_code == 200
+    assert stage_calls[-1][0] == str(staged_file.resolve())
+
+    denied_build = client.post(
+        "/c2/stack/build", json={"backend": "havoc", "out": str(outside)}
+    )
+    assert denied_build.status_code == 403
+    assert build_calls == []
+
+    allowed_build = client.post(
+        "/c2/stack/build", json={"backend": "havoc", "out": "beacon.exe"}
+    )
+    assert allowed_build.status_code == 200
+    assert build_calls == [str((root / "beacon.exe").resolve())]
 
 
 def test_server_profile_isolation(tmp_path: Path) -> None:
@@ -859,6 +1798,19 @@ def test_node_definition_drift_invalidates_cache(tmp_path: Path) -> None:
 
     v2_fp = orch._node_fingerprint(node_v2)
     assert v1_fp != v2_fp
+
+    # Every material execution/verification field participates in the resume
+    # fingerprint, including the path and HITL gate that used to be omitted.
+    from dataclasses import replace
+
+    baseline = orch._node_fingerprint(node_v1)
+    for changes in (
+        {"path": "remote"},
+        {"hitl_gate": "dcsync"},
+        {"timeout_seconds": 17},
+        {"teardown": {"command": ["cleanup", "--target", "x"]}},
+    ):
+        assert orch._node_fingerprint(replace(node_v1, **changes)) != baseline
 
 
 def test_mcp_forwards_api_key(monkeypatch) -> None:

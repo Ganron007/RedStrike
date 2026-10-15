@@ -3,13 +3,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from redstrike.runtime import crypto
+from redstrike.runtime.filelock import EngagementFileLock, atomic_write
 
 logger = logging.getLogger(__name__)
 
@@ -68,9 +68,11 @@ class CredentialLedger:
         self.dir = Path(base) / engagement_id
         self.path = self.dir / "creds.json"
         self._creds: dict[str, Credential] = {}
+        self._baseline_creds: dict[str, Credential] = {}
         self._key: bytes | None = None
         if self.path.is_file():
-            self._load()
+            with EngagementFileLock(self.dir):
+                self._load()
 
     def _key_bytes(self, *, create: bool) -> bytes:
         if self._key is None or create:
@@ -111,8 +113,6 @@ class CredentialLedger:
 
         items = raw.get("credentials", raw) if isinstance(raw, dict) else {}
 
-        key_exists = (self.dir / "key.bin").is_file() or bool(os.environ.get("REDSTRIKE_LEDGER_KEY"))
-
         if not is_encrypted:
             if integrity:
                 try:
@@ -129,15 +129,14 @@ class CredentialLedger:
                         self.path,
                     )
             else:
-                if key_exists and not crypto.unverified_allowed():
+                if not crypto.unverified_allowed():
                     raise crypto.IntegrityError(
-                        f"ledger {self.path} has no integrity seal on a keyed engagement (tamper or downgrade)"
+                        f"ledger {self.path} has no integrity seal; use import_legacy() for an explicit migration or REDSTRIKE_LEDGER_UNVERIFIED=1 for recovery"
                     )
-                if raw:
-                    logger.warning(
-                        "ledger %s has no integrity seal; loading under legacy/unverified policy",
-                        self.path,
-                    )
+                logger.warning(
+                    "ledger %s has no integrity seal; loading under legacy/unverified policy",
+                    self.path,
+                )
 
         self._creds = {}
         if isinstance(items, dict):
@@ -147,36 +146,63 @@ class CredentialLedger:
             for payload in items:
                 name = str(payload["name"])
                 self._creds[name] = _from_payload(name, payload)
+        self._baseline_creds = _copy_credentials(self._creds)
 
     def save(self) -> None:
-        self.dir.mkdir(parents=True, exist_ok=True)
-        key = self._key_bytes(create=True)
-        credentials = {name: asdict(cred) for name, cred in sorted(self._creds.items())}
-        payload: dict[str, Any] = {
-            "engagement_id": self.engagement_id,
-            "credentials": credentials,
-        }
-        envelope: dict[str, Any] = {"engagement_id": self.engagement_id}
-        if crypto.encryption_requested():
-            if not crypto.encryption_available():
-                raise RuntimeError(
-                    "REDSTRIKE_LEDGER_ENCRYPT requested but 'cryptography' package is unavailable"
-                )
-            encrypted = crypto.encrypt_text(json.dumps(payload), key=key)
-            if encrypted is None:
-                raise RuntimeError("Failed to produce encrypted ledger envelope")
-            envelope["encrypted"] = encrypted
-            envelope["integrity"] = crypto.seal(encrypted, key=key)
-        if "encrypted" not in envelope:
-            envelope["credentials"] = credentials
-            envelope["integrity"] = crypto.seal(credentials, key=key)
-        tmp = self.dir / f"creds.{uuid.uuid4().hex}.tmp"
-        tmp.write_text(json.dumps(envelope, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, self.path)
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
+        with EngagementFileLock(self.dir):
+            allow_legacy_replace = getattr(self, "_allow_legacy_replace", False)
+            latest = (
+                CredentialLedger(self.engagement_id, root=self.dir.parent)
+                if self.path.is_file() and not allow_legacy_replace
+                else None
+            )
+            merged = _copy_credentials(latest._creds if latest is not None else {})
+            baseline = self._baseline_creds
+            missing = object()
+            for name in sorted(set(baseline) | set(self._creds)):
+                before = baseline.get(name, missing)
+                after = self._creds.get(name, missing)
+                if after == before:
+                    continue
+                current = (latest._creds.get(name, missing) if latest is not None else missing)
+                if current != before and current != after:
+                    raise RuntimeError(
+                        f"concurrent credential update conflict for '{name}' in engagement "
+                        f"'{self.engagement_id}'; reload the ledger and retry"
+                    )
+                if after is missing:
+                    merged.pop(name, None)
+                else:
+                    merged[name] = _copy_credentials({name: after})[name]
+
+            key = self._key_bytes(create=True)
+            credentials = {name: asdict(cred) for name, cred in sorted(merged.items())}
+            payload: dict[str, Any] = {
+                "engagement_id": self.engagement_id,
+                "credentials": credentials,
+            }
+            envelope: dict[str, Any] = {"engagement_id": self.engagement_id}
+            if crypto.encryption_requested():
+                if not crypto.encryption_available():
+                    raise RuntimeError(
+                        "REDSTRIKE_LEDGER_ENCRYPT requested but 'cryptography' package is unavailable"
+                    )
+                encrypted = crypto.encrypt_text(json.dumps(payload), key=key)
+                if encrypted is None:
+                    raise RuntimeError("Failed to produce encrypted ledger envelope")
+                envelope["encrypted"] = encrypted
+                envelope["integrity"] = crypto.seal(encrypted, key=key)
+            if "encrypted" not in envelope:
+                envelope["credentials"] = credentials
+                envelope["integrity"] = crypto.seal(credentials, key=key)
+            atomic_write(self.path, json.dumps(envelope, indent=2) + "\n")
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+            self._creds = merged
+            self._baseline_creds = _copy_credentials(merged)
+            self._allow_legacy_replace = False
 
     @classmethod
     def import_legacy(
@@ -190,9 +216,37 @@ class CredentialLedger:
         src = Path(source_path)
         if not src.is_file():
             raise FileNotFoundError(f"Source ledger file not found: {source_path}")
-        ledger = cls(engagement_id, root=root)
+        if not engagement_id or "/" in engagement_id or "\\" in engagement_id:
+            raise ValueError("engagement_id must be a simple identifier")
+        # Import is the sole normal path that accepts an unsealed source. The
+        # target constructor remains strict, including when an attacker has
+        # removed both the seal and the sidecar key.
+        ledger = cls.__new__(cls)
+        ledger.engagement_id = engagement_id
+        if root is not None:
+            base = Path(root)
+        else:
+            env_home = os.environ.get("REDSTRIKE_HOME")
+            base = (
+                Path(env_home) / "engagements"
+                if env_home
+                else Path.home() / ".redstrike" / "engagements"
+            )
+        ledger.dir = Path(base) / engagement_id
+        ledger.path = ledger.dir / "creds.json"
+        if ledger.path.is_file() and src.resolve() != ledger.path.resolve():
+            raise FileExistsError(
+                f"credential ledger already exists for engagement '{engagement_id}'; "
+                "refusing to replace it during legacy import"
+            )
+        ledger._creds = {}
+        ledger._baseline_creds = {}
+        ledger._allow_legacy_replace = True
+        ledger._key = None
         raw = json.loads(src.read_text(encoding="utf-8"))
-        items = raw.get("credentials", raw) if isinstance(raw, dict) else {}
+        if not isinstance(raw, dict) or "encrypted" in raw:
+            raise ValueError("import_legacy accepts a plaintext JSON credential ledger only")
+        items = raw.get("credentials", raw)
         ledger._creds = {}
         if isinstance(items, dict):
             for name, payload in items.items():
@@ -201,6 +255,7 @@ class CredentialLedger:
             for payload in items:
                 name = str(payload["name"])
                 ledger._creds[name] = _from_payload(name, payload)
+        ledger._baseline_creds = {}
         ledger.dir.mkdir(parents=True, exist_ok=True)
         marker = ledger.dir / ".legacy_import"
         marker.write_text(
@@ -286,3 +341,7 @@ def _from_payload(name: str, payload: dict[str, Any]) -> Credential:
         token=payload.get("token"),
         expires_at=payload.get("expires_at"),
     )
+
+
+def _copy_credentials(credentials: dict[str, Credential]) -> dict[str, Credential]:
+    return {name: Credential(**asdict(credential)) for name, credential in credentials.items()}

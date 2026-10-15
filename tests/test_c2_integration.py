@@ -24,7 +24,7 @@ from redstrike.runtime.beachhead import (
     ExecutionPath,
     StepPlan,
 )
-from redstrike.runtime.intents import IntentRegistry
+from redstrike.runtime.intents import DEFAULT_REGISTRY, IntentRegistry
 from redstrike.runtime.orchestrator import CampaignOrchestrator
 from redstrike.runtime.windows_transport import argv_for_plan
 
@@ -163,6 +163,32 @@ def test_command_runner_c2_dispatch():
     assert "Kerberoasting" in result.stdout
     assert len(mock_client.calls) == 1
     assert mock_client.calls[0][0] == "execute_assembly"
+
+
+def test_command_runner_uses_call_spec_backend_when_campaign_default_differs():
+    configured_havoc = MockC2Client(C2Backend.HAVOC)
+    selected_adaptix = MockC2Client(C2Backend.ADAPTIX)
+    resolved = []
+
+    def client_for_backend(backend):
+        resolved.append(backend)
+        return selected_adaptix
+
+    runner = CommandRunner(
+        c2_client=configured_havoc,
+        c2_client_factory=client_for_backend,
+    )
+    spec = DEFAULT_REGISTRY.build_spec(
+        "c2.adaptix.shell",
+        {"session_id": "same-session-id", "command": "whoami"},
+    )
+
+    result = runner.run(spec)
+
+    assert result.return_code == 0
+    assert resolved == [C2Backend.ADAPTIX]
+    assert configured_havoc.calls == []
+    assert selected_adaptix.calls[0][0] == "shell"
 
 
 def test_beachhead_router_c2_session():
@@ -427,6 +453,23 @@ def test_mythic_client_factory():
     client = get_c2_client(C2Backend.MYTHIC, endpoint="http://127.0.0.1:7443")
     assert isinstance(client, MythicClient)
     assert client.endpoint == "http://127.0.0.1:7443"
+
+
+def test_mythic_tasking_fails_closed_without_configured_credentials(monkeypatch):
+    from redstrike.c2.mythic import MythicAuthConfigurationError, MythicClient
+
+    monkeypatch.delenv("MYTHIC_API_KEY", raising=False)
+    monkeypatch.delenv("MYTHIC_PASSWORD", raising=False)
+    client = MythicClient(endpoint="http://127.0.0.1:7443")
+    with patch.object(client, "_post") as mock_post:
+        with pytest.raises(MythicAuthConfigurationError, match="MYTHIC_API_KEY"):
+            client._ensure_auth()
+        with pytest.raises(MythicAuthConfigurationError, match="MYTHIC_USERNAME"):
+            client._login()
+        result = client._create_task(1, "shell", "whoami")
+        assert result["status"] == "error"
+        assert "MYTHIC_PASSWORD" in result["error"]
+        mock_post.assert_not_called()
 
 
 def test_mythic_intent_registry():
@@ -730,10 +773,10 @@ def test_portal_adaptix_shell_polls_completed_tasks():
 
     client = PortalClient(backend=C2Backend.ADAPTIX, endpoint="http://portal:8000")
     with patch.object(client, "_adaptix_task_ids", return_value={"old1"}), \
-         patch.object(client, "_post_json", return_value={"ok": True}) as mock_post, \
+         patch.object(client, "_post_json", return_value={"ok": True, "task_id": "new9"}) as mock_post, \
          patch.object(client, "_adaptix_tasks", return_value=[
              {"a_task_id": "old1", "a_text": "stale output"},
-             {"a_task_id": "new9", "a_text": "NT AUTHORITY\\SYSTEM"},
+             {"a_task_id": "new9", "a_completed": True, "a_text": "NT AUTHORITY\\SYSTEM"},
          ]), \
          patch("redstrike.c2.portal.time.sleep"):
         res = client.shell("52804c91", "shell whoami")
@@ -746,18 +789,69 @@ def test_portal_adaptix_shell_polls_completed_tasks():
         }
 
 
+def test_portal_adaptix_refuses_missing_task_correlation_id():
+    from redstrike.c2.portal import PortalClient
+
+    client = PortalClient(backend=C2Backend.ADAPTIX, endpoint="http://portal:8000")
+    with patch.object(client, "_adaptix_task_ids", return_value={"old1"}), \
+         patch.object(client, "_post_json", return_value={"ok": True}), \
+         patch.object(client, "_adaptix_tasks") as poll:
+        res = client.shell("52804c91", "shell whoami")
+        assert res.return_code == 2
+        assert "did not return an Adaptix task ID" in res.stderr
+        poll.assert_not_called()
+
+
 def test_portal_adaptix_shell_timeout():
     """No new completed adaptix task within the window -> timed_out result."""
     from redstrike.c2.portal import PortalClient
 
     client = PortalClient(backend=C2Backend.ADAPTIX, endpoint="http://portal:8000", timeout_seconds=60)
     with patch.object(client, "_adaptix_task_ids", return_value=set()), \
-         patch.object(client, "_post_json", return_value={"ok": True}), \
+         patch.object(client, "_post_json", return_value={"ok": True, "task_id": "new-timeout"}), \
          patch.object(client, "_adaptix_tasks", return_value=[]), \
          patch("redstrike.c2.portal.time.sleep"):
         res = client.shell("52804c91", "shell whoami", timeout_seconds=1)
         assert res.return_code == 124
         assert res.timed_out is True
+
+
+def test_portal_client_api_key_uses_https_only(monkeypatch):
+    from redstrike.c2.portal import PortalClient
+
+    monkeypatch.setenv("C2STACK_API_KEY", "portal-secret")
+    client = PortalClient(endpoint="https://portal.example")
+    requests = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return b'{"ok":true}'
+
+    def fake_urlopen(request, **_kwargs):
+        requests.append(request)
+        return Response()
+
+    with patch("redstrike.c2.portal.urlopen", side_effect=fake_urlopen):
+        client._get_json("/api/ops/sessions")
+        client._post_json("/api/ops/task", {"command": "whoami"})
+
+    assert len(requests) == 2
+    for request in requests:
+        headers = {key.lower(): value for key, value in request.header_items()}
+        assert headers["x-api-key"] == "portal-secret"
+
+    cleartext = PortalClient(endpoint="http://portal.example:8000")
+    with patch("redstrike.c2.portal.urlopen") as send:
+        result = cleartext._get_json("/api/ops/sessions")
+    assert result["ok"] is False
+    assert "use HTTPS" in result["error"]
+    send.assert_not_called()
 
 
 def test_portal_psexec_rejected():

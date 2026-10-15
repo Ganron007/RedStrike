@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 
 from redstrike.core.models import EvidenceRecord, Finding
+from redstrike.runtime.filelock import EngagementFileLock, EngagementTransaction, atomic_write
 
 
 def _engagement_dir(engagement_id: str, root: Path | None) -> Path:
@@ -50,6 +51,8 @@ class EvidenceStore:
             return self._evidence_ids
         ids: set[str] = set()
         if self.evidence_path.is_file():
+            if os.name == "posix":
+                os.chmod(self.evidence_path, 0o600)
             for line in self.evidence_path.read_text(encoding="utf-8").splitlines():
                 line = line.strip()
                 if not line:
@@ -66,6 +69,8 @@ class EvidenceStore:
             return self._findings
         payload: dict[str, dict] = {}
         if self.findings_path.is_file():
+            if os.name == "posix":
+                os.chmod(self.findings_path, 0o600)
             try:
                 data = json.loads(self.findings_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
@@ -88,51 +93,61 @@ class EvidenceStore:
     ) -> int:
         """Persist one response's evidence + findings. Returns findings added."""
         added = 0
-        self.dir.mkdir(parents=True, exist_ok=True)
-        if evidence is not None:
-            known = self._load_evidence_ids()
-            if evidence.id not in known:
-                with self.evidence_path.open("a", encoding="utf-8") as handle:
-                    handle.write(
-                        json.dumps(evidence.model_dump(mode="json"), ensure_ascii=True) + "\n"
+        with EngagementTransaction(self.dir):
+            # Cached data can be stale when another API/CLI process wrote since
+            # this EvidenceStore instance was created; reload under the lock.
+            self._evidence_ids = None
+            self._findings = None
+            if evidence is not None:
+                known = self._load_evidence_ids()
+                if evidence.id not in known:
+                    existing = (
+                        self.evidence_path.read_bytes() if self.evidence_path.is_file() else b""
                     )
-                known.add(evidence.id)
-        if findings:
-            merged = self._load_findings()
-            for finding in findings:
-                if finding.id in merged:
-                    continue
-                merged[finding.id] = finding.model_dump(mode="json")
-                added += 1
-            if added:
-                tmp = self.findings_path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
-                os.replace(tmp, self.findings_path)
+                    if existing and not existing.endswith(b"\n"):
+                        existing += b"\n"
+                    line = json.dumps(evidence.model_dump(mode="json"), ensure_ascii=True) + "\n"
+                    atomic_write(self.evidence_path, existing + line.encode("utf-8"))
+                    known.add(evidence.id)
+            if findings:
+                merged = self._load_findings()
+                for finding in findings:
+                    if finding.id in merged:
+                        continue
+                    merged[finding.id] = finding.model_dump(mode="json")
+                    added += 1
+                if added:
+                    atomic_write(self.findings_path, json.dumps(merged, indent=2) + "\n")
         return added
 
     # ------------------------------------------------------------- reading
     def evidence(self) -> list[EvidenceRecord]:
         records: list[EvidenceRecord] = []
-        if not self.evidence_path.is_file():
-            return records
-        for line in self.evidence_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                records.append(EvidenceRecord.model_validate(json.loads(line)))
-            except (ValueError, TypeError):
-                continue
+        with EngagementFileLock(self.dir):
+            if not self.evidence_path.is_file():
+                return records
+            if os.name == "posix":
+                os.chmod(self.evidence_path, 0o600)
+            for line in self.evidence_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    records.append(EvidenceRecord.model_validate(json.loads(line)))
+                except (ValueError, TypeError):
+                    continue
         return records
 
     def findings(self) -> list[Finding]:
         found: list[Finding] = []
-        for payload in self._load_findings().values():
-            try:
-                found.append(Finding.model_validate(payload))
-            except (ValueError, TypeError):
-                continue
+        with EngagementFileLock(self.dir):
+            for payload in self._load_findings().values():
+                try:
+                    found.append(Finding.model_validate(payload))
+                except (ValueError, TypeError):
+                    continue
         return found
 
     def persisted(self) -> bool:
-        return self.evidence_path.is_file() or self.findings_path.is_file()
+        with EngagementFileLock(self.dir):
+            return self.evidence_path.is_file() or self.findings_path.is_file()

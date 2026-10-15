@@ -38,6 +38,7 @@ class MeridianClient(BaseC2Client):
         timeout_seconds: int = 60,
         command: list[str] | str | None = None,
     ) -> None:
+        self.backend = C2Backend.MERIDIAN
         self.endpoint = endpoint
         self.api_key = api_key or os.environ.get("MERIDIAN_API_KEY")
         self.timeout_seconds = timeout_seconds

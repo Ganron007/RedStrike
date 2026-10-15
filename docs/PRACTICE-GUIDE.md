@@ -13,7 +13,7 @@ Modern Active Directory (AD) and Active Directory Certificate Services (ADCS) en
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │                                    THE REDSTRIKE MENTAL MODEL                                    │
 ├──────────────────────────────────────┬───────────────────────────────────────────────────────────┤
-│ 🧠 THE BRAIN (Autonomous LLM)        │ 🛡️ THE BODY (RedStrike Policy & Execution Engine)          │
+│ 🧠 THE BRAIN (External LLM Agent)    │ 🛡️ THE BODY (RedStrike Policy & Execution Engine)          │
 ├──────────────────────────────────────┼───────────────────────────────────────────────────────────┤
 │ • Analyzes domain topology & graphs  │ • Enforces hard boundaries (`scope.yaml` validation)     │
 │ • Plans strategic kill-chains        │ • ✋ Pauses for Human Operator approval on high-risk jumps│
@@ -53,8 +53,8 @@ Copy-Item examples\scope.example.yaml scope.yaml
 Open `scope.yaml` and configure your targets (see `examples/scope.example.yaml` for the full key set):
 ```yaml
 allowed_targets:
-  - "192.168.1.7"
-  - "192.168.1.11"
+  - "192.0.2.7"
+  - "192.0.2.11"
 allowed_domains:
   - "example.lab"
 allowed_modes: [observe, assess]
@@ -87,7 +87,7 @@ redstrike-campaign run --phase 1-3 --beachhead windows --operator linux --engage
 
 ---
 
-## 4. Connecting Autonomous LLMs via MCP
+## 4. Connecting External LLM Agents via MCP
 
 RedStrike exposes an **Intent-Level MCP Server (`redstrike-mcp`)** enabling Claude Desktop, Cursor, and custom agent swarms to interact safely.
 
@@ -161,7 +161,7 @@ Add to `.vscode/mcp.json` in your workspace root:
 **Objective**: Audit Certificate Templates and identify misconfigured enrollment policies.
 
 1. Prompt the agent:
-   > *"Run a Certipy find assessment on the CA at `192.168.1.10` and check for ESC1 through ESC4 misconfigurations."*
+   > *"Run a Certipy find assessment on the CA at `192.0.2.10` and check for ESC1 through ESC4 misconfigurations."*
 2. **What RedStrike Executes**:
    - Calls `redstrike/builders/certipy.py:find`.
    - Returns discovered vulnerable templates (`ESC1-SmartCard`, `ESC4-Template`).

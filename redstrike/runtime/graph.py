@@ -114,6 +114,25 @@ def targets_from_args(args: dict[str, Any]) -> list[str]:
     return seen
 
 
+def cloud_targets_from_args(args: dict[str, Any]) -> list[str]:
+    """Every tenant/domain-like cloud target in an intent-args mapping."""
+    values: list[str] = []
+    for key in CLOUD_TARGET_ARG_KEYS:
+        raw = args.get(key)
+        if raw in (None, ""):
+            continue
+        if isinstance(raw, (list, tuple)):
+            values.extend(str(item) for item in raw if str(item).strip())
+        else:
+            values.append(str(raw))
+    seen: list[str] = []
+    for value in values:
+        text = value.strip()
+        if text and text not in seen:
+            seen.append(text)
+    return seen
+
+
 def collect_scope_targets(node: CampaignNode) -> list[str]:
     """Every scope target a node declares: explicit `target(s)` plus all
     target-like intent args (host/dc/kdc/ca/... — see TARGET_ARG_KEYS)."""
@@ -127,17 +146,12 @@ def collect_scope_targets(node: CampaignNode) -> list[str]:
 
 
 def collect_cloud_targets(node: CampaignNode) -> list[str]:
-    """Cloud (Entra ID) targets a node declares: `tenant:`-style intent args or
-    an explicit `targets:` entry on a cloud-only node (see CLOUD_TARGET_ARG_KEYS)."""
-    values: list[str] = []
-    for key in CLOUD_TARGET_ARG_KEYS:
-        raw = (node.intent_args or {}).get(key)
-        if raw in (None, ""):
-            continue
-        if isinstance(raw, (list, tuple)):
-            values.extend(str(item) for item in raw if str(item).strip())
-        else:
-            values.append(str(raw))
+    """Cloud (Entra ID) targets declared through tenant-style intent args.
+
+    Explicit graph ``targets`` remain host targets and require a host/domain
+    scope list; they are never reinterpreted as cloud tenants.
+    """
+    values = cloud_targets_from_args(node.intent_args or {})
     seen: list[str] = []
     for value in values:
         text = value.strip()
@@ -242,7 +256,7 @@ def resolve_graph_path(
                 p = Path(str(cand))
                 if p.is_file():
                     return p
-            except Exception:
+            except (AttributeError, ModuleNotFoundError, OSError, TypeError, ValueError):
                 pass
             raise FileNotFoundError(f"campaign graph not found: {path}")
         return path
@@ -272,7 +286,7 @@ def resolve_graph_path(
             p = Path(str(cand))
             if p.is_file():
                 return p
-    except Exception:
+    except (AttributeError, ModuleNotFoundError, OSError, TypeError, ValueError):
         pass
 
     raise FileNotFoundError(

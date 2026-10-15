@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import uuid
@@ -8,6 +10,9 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any
+
+from redstrike.runtime.crypto import IntegrityError, load_key, seal
+from redstrike.runtime.filelock import EngagementFileLock, atomic_write
 
 
 class HitlGate(str, Enum):
@@ -26,7 +31,11 @@ KNOWN_GATES = {g.value for g in HitlGate}
 
 
 def ungated_requested() -> bool:
-    """Opt-in ungated mode: ``REDSTRIKE_UNGATED=1``, ``REDSTRIKE_PROFILE=autonomous``, or CLI/API ``--profile autonomous``."""
+    """Return whether the caller selected a wider scope policy profile.
+
+    This selection does not disable standalone HITL; ``CADRE_ROOT`` is the
+    explicit integration opt-in for that behavior.
+    """
     if os.environ.get("REDSTRIKE_UNGATED", "").strip().lower() in {"1", "true", "yes"}:
         return True
     profile = os.environ.get("REDSTRIKE_PROFILE", "").strip().lower()
@@ -34,21 +43,15 @@ def ungated_requested() -> bool:
 
 
 def hitl_required(profile: str | None = None, policy: Any = None) -> bool:
-    """HITL is active for 'gated' profile (default). 'autonomous' profile runs ungated under scope.
+    """Require operator approval in standalone mode; CADRE integration opts out.
 
-    Set ``REDSTRIKE_REQUIRE_HITL=1`` to force human approval gates unconditionally.
+    ``REDSTRIKE_REQUIRE_HITL=1`` forces approvals even when ``CADRE_ROOT`` is
+    set. Profile and scope-policy flags cannot disable HITL for the standalone
+    public product.
     """
     if os.environ.get("REDSTRIKE_REQUIRE_HITL", "").strip() == "1":
         return True
-    if policy is not None and getattr(policy, "ungated", False):
-        return False
-    if profile is not None:
-        p = profile.strip().lower()
-        if p in {"autonomous", "campaign", "lab-ungated"}:
-            return False
-        if p in {"gated", "standalone", "lab-readonly"}:
-            return True
-    return not ungated_requested()
+    return not os.environ.get("CADRE_ROOT", "").strip()
 
 
 @dataclass
@@ -73,6 +76,7 @@ class EngagementState:
     #: Audit trail of credential reveals ({name, ts}) — UI/API reveals are loud.
     reveals: list[dict[str, str]] = field(default_factory=list)
     revision: int = 0
+    approval_journal_head: str | None = None
     #: Process-local approvals (autonomous/ungated profiles). NEVER persisted:
     #: a later run in a gated profile must not inherit phantom approvals.
     _auto_approved: set[str] = field(default_factory=set, repr=False, compare=False)
@@ -146,6 +150,7 @@ class EngagementState:
             },
             reveals=[dict(item) for item in (data.get("reveals") or []) if isinstance(item, dict)],
             revision=int(data.get("revision") or 0),
+            approval_journal_head=data.get("approval_journal_head"),
         )
 
 
@@ -167,32 +172,116 @@ class EngagementStore:
         self.engagement_id = engagement_id
         self.dir = Path(base) / engagement_id
         self.path = self.dir / "state.json"
+        self.approvals_path = self.dir / "approvals.jsonl"
 
     def load(self) -> EngagementState | None:
+        if not self.path.is_file() and not self.approvals_path.is_file():
+            return None
+        with EngagementFileLock(self.dir):
+            return self._load_unlocked()
+
+    def _load_unlocked(self) -> EngagementState | None:
         if not self.path.is_file():
             return None
-        return EngagementState.from_dict(json.loads(self.path.read_text(encoding="utf-8")))
+        state = EngagementState.from_dict(json.loads(self.path.read_text(encoding="utf-8")))
+        if self.approvals_path.is_file():
+            key = load_key(self.dir, create=False)
+            events = self._read_approval_events(key)
+            journal_approvals = [event["approval"] for event in events]
+            journal_keys = {self._approval_key(item) for item in journal_approvals}
+            state_keys = {self._approval_key(item) for item in state.approvals}
+            heads = {event["record_hash"] for event in events}
+            if state.approval_journal_head and state.approval_journal_head not in heads:
+                raise IntegrityError("approval audit journal is missing the committed state checkpoint")
+            if state_keys - journal_keys:
+                raise IntegrityError("engagement state contains approvals missing from its audit journal")
+            # The append-only journal is authoritative. A crash after appending
+            # an approval but before replacing state.json must not lose it.
+            state.approvals = journal_approvals
+            state.approved_gates = list(dict.fromkeys(item["gate"] for item in journal_approvals))
+            state.approval_journal_head = events[-1]["record_hash"] if events else None
+        return state
+
+    @staticmethod
+    def _approval_key(approval: dict[str, str]) -> tuple[str, str, str]:
+        return (str(approval.get("gate", "")), str(approval.get("note", "")), str(approval.get("ts", "")))
+
+    @staticmethod
+    def _canonical(value: Any) -> bytes:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    def _read_approval_events(self, key: bytes) -> list[dict[str, Any]]:
+        raw = self.approvals_path.read_bytes()
+        if raw and not raw.endswith(b"\n"):
+            raise IntegrityError("approval audit journal ends with an incomplete record")
+        lines = raw.splitlines()
+        events: list[dict[str, Any]] = []
+        event_ids: set[str] = set()
+        previous_hash = "0" * 64
+        for sequence, line in enumerate(lines, start=1):
+            try:
+                event = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                raise IntegrityError("approval audit journal contains invalid JSON") from exc
+            if not isinstance(event, dict):
+                raise IntegrityError("approval audit journal record must be an object")
+            body = {name: event.get(name) for name in ("event_id", "sequence", "previous_hash", "approval")}
+            approval = body["approval"]
+            if (
+                body["sequence"] != sequence
+                or body["previous_hash"] != previous_hash
+                or not isinstance(body["event_id"], str)
+                or not body["event_id"]
+                or body["event_id"] in event_ids
+                or not isinstance(approval, dict)
+                or approval.get("gate") not in KNOWN_GATES
+                or not isinstance(event.get("seal"), dict)
+                or not hmac.compare_digest(
+                    str(event["seal"].get("hmac", "")),
+                    str(seal(body, key=key).get("hmac", "")),
+                )
+                or event["seal"].get("algo") != seal(body, key=key).get("algo")
+            ):
+                raise IntegrityError(f"approval audit journal verification failed at record {sequence}")
+            previous_hash = hashlib.sha256(line).hexdigest()
+            event_ids.add(body["event_id"])
+            events.append({**body, "seal": event["seal"], "record_hash": previous_hash})
+        return events
+
+    def _append_approval_events(self, approvals: list[dict[str, str]], key: bytes) -> str | None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        existing = self._read_approval_events(key) if self.approvals_path.is_file() else []
+        seen = {self._approval_key(event["approval"]) for event in existing}
+        previous_hash = existing[-1]["record_hash"] if existing else "0" * 64
+        with self.approvals_path.open("ab") as stream:
+            for approval in approvals:
+                approval_key = self._approval_key(approval)
+                if approval_key in seen:
+                    continue
+                body = {
+                    "event_id": uuid.uuid4().hex,
+                    "sequence": len(existing) + 1,
+                    "previous_hash": previous_hash,
+                    "approval": dict(approval),
+                }
+                event = {**body, "seal": seal(body, key=key)}
+                encoded = self._canonical(event)
+                stream.write(encoded + b"\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+                previous_hash = hashlib.sha256(encoded).hexdigest()
+                existing.append({**event, "record_hash": previous_hash})
+                seen.add(approval_key)
+        try:
+            os.chmod(self.approvals_path, 0o600)
+        except OSError:
+            pass
+        return existing[-1]["record_hash"] if existing else None
 
     def save(self, state: EngagementState) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
-        lock_path = self.dir / ".lock"
-        lock_fd = open(lock_path, "a+b")
-        try:
-            if os.name == "nt":
-                import msvcrt
-                try:
-                    lock_fd.seek(0)
-                    msvcrt.locking(lock_fd.fileno(), msvcrt.LK_LOCK, 1)
-                except OSError:
-                    pass
-            else:
-                import fcntl
-                try:
-                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
-                except OSError:
-                    pass
-
-            existing = self.load()
+        with EngagementFileLock(self.dir):
+            existing = self._load_unlocked()
             if existing is not None:
                 merged_gates = list(dict.fromkeys(existing.approved_gates + state.approved_gates))
                 state.approved_gates = merged_gates
@@ -227,28 +316,24 @@ class EngagementStore:
             else:
                 state.revision = max(state.revision, 0) + 1
 
-            tmp = self.dir / f"state.{uuid.uuid4().hex}.tmp"
-            tmp.write_text(json.dumps(state.to_dict(), indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, self.path)
-            try:
-                os.chmod(self.path, 0o600)
-            except OSError:
-                pass
-        finally:
-            if os.name == "nt":
-                import msvcrt
-                try:
-                    lock_fd.seek(0)
-                    msvcrt.locking(lock_fd.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
-            else:
-                import fcntl
-                try:
-                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            lock_fd.close()
+            # Legacy state may contain approved gates without a corresponding
+            # event. Give those existing approvals a clearly labeled migration
+            # record before making the journal authoritative.
+            approval_gates = {item.get("gate") for item in state.approvals}
+            for gate in state.approved_gates:
+                if gate not in approval_gates:
+                    state.approvals.append(
+                        {
+                            "gate": gate,
+                            "note": "migrated approval from legacy engagement state",
+                            "ts": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
+            if state.approvals or self.approvals_path.exists():
+                key = load_key(self.dir, create=True)
+                state.approval_journal_head = self._append_approval_events(state.approvals, key)
+
+            atomic_write(self.path, json.dumps(state.to_dict(), indent=2) + "\n")
 
     def get_or_create(
         self,

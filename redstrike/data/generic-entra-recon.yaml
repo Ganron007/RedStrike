@@ -9,6 +9,9 @@ name: "Generic Entra ID / Hybrid Identity Reconnaissance"
 # `allowed_cloud_domains` in the scope policy before ANY live run — add e.g.
 #   allowed_tenants: ["contoso.onmicrosoft.com"]
 # to scope.yaml. Without it, live runs fail closed on every cloud node.
+# A tenant label only authorizes an intent when its typed builder passes that
+# tenant to the operation. Ambient-context and local/token-only Entra builders
+# are marked as stubs below until they can bind to or verify the scoped tenant.
 #
 # Credentials: ENTRA-AUTH needs an operator credential named `entra_operator`
 # in the ledger (seed it or `redstrike campaign start --seed <file>`); the
@@ -52,6 +55,7 @@ nodes:
     intent: "entra.roadrecon_gather"
     intent_args:
       mfa: true
+    stub: true # Reads ambient .roadtools_auth; the builder cannot bind its tenant.
     depends_on: ["ENTRA-02-ROADRECON-AUTH"]
     when:
       verified: ["ENTRA-02-ROADRECON-AUTH"]
@@ -65,6 +69,7 @@ nodes:
     intent: "entra.account_show"
     intent_args:
       tenant: "contoso.onmicrosoft.com"
+    stub: true # az account show ignores tenant and reads the ambient CLI context.
     # Structured verification: az emits JSON, so assert on the document
     # instead of a stdout marker. Replace the GUID with your tenant's id.
     success_json:
@@ -81,6 +86,7 @@ nodes:
       tenant: "contoso.onmicrosoft.com"
       url: "https://graph.microsoft.com/v1.0/users"
       query: "value[].{upn:userPrincipalName,id:id,account:accountEnabled}"
+    stub: true # az rest uses the ambient CLI token; the builder has no tenant binding.
     success_marker: "ENTRA_05_GRAPH_USERS_OK"
 
   - id: "ENTRA-06-SSO-TICKET"
@@ -92,6 +98,7 @@ nodes:
     intent_args:
       tenant: "contoso.onmicrosoft.com"
       sid_string: "S-1-5-21-000000000-000000000-000000000-1101"
+    stub: true # This local ticket builder does not consume the tenant label.
     requires_cred: "azuread_ssoacc"
     hitl_gate: "cloud_takeover"
     idempotent: false

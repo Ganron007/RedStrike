@@ -346,8 +346,7 @@
             <span class="hint-sub">Unified multi-framework integration (Sliver &middot; Havoc &middot; Mythic &middot; Adaptix &middot; Meridian)</span>
           </div>
           <div class="vault-actions c2-endpoint-bar">
-            <span class="strip-label">C2STACK PORTAL:</span>
-            <input id="c2EndpointInput" class="path-input" style="width:210px" value="http://127.0.0.1:8000" placeholder="http://127.0.0.1:8000" spellcheck="false" title="C2Stack Flight Control portal URL (Docker host IP & port)">
+            <span class="hint-sub">Portal endpoint is configured on the RedStrike API server via C2STACK_PORTAL_URL.</span>
             <button id="btnRefreshC2" class="btn btn-primary btn-sm" title="Query C2Stack portal for unified fleet sessions">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
               Probe &amp; Refresh
@@ -569,9 +568,7 @@
           <input id="modalEngageId" class="form-input" value="demo">
         </div>
         <div class="form-group">
-          <label class="form-label" for="modalC2Endpoint">C2Stack Flight Control URL:</label>
-          <input id="modalC2Endpoint" class="form-input" value="http://127.0.0.1:8000" placeholder="http://127.0.0.1:8000">
-          <span class="field-hint">Docker host IP &amp; port running C2Stack portal.</span>
+          <span class="field-hint">C2Stack portal access is configured by the RedStrike API server through C2STACK_PORTAL_URL.</span>
         </div>
 
       </div>

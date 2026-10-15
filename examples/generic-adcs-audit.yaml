@@ -42,7 +42,7 @@ nodes:
     intent_args:
       pfx: "admin.pfx"
       domain: "example.lab"
-      dc_ip: "192.168.1.10"
+      dc_ip: "192.0.2.10"
       unpac: true
     produces_cred: "administrator_nt_hash"
     hitl_gate: "ticket"

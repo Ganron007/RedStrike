@@ -72,6 +72,32 @@ def test_stack_sessions_filter_and_select():
         assert client.select_session("sliver") is None
         assert client.select_session("sliver", alive_only=False)["id"] == "a5d9dc29"
         assert client.select_session("havoc", hostname="nope") is None
+        assert client.select_session("havoc", hostname="windows") is None
+
+
+def test_stack_session_selection_requires_one_exact_host():
+    client = C2StackClient(endpoint="http://portal:8000")
+    fleet = {
+        "sessions": [
+            {"id": "similar", "backend": "havoc", "hostname": "WINDOWS-HOST-2", "is_alive": True},
+            {"id": "exact", "backend": "havoc", "hostname": "WINDOWS-HOST.", "is_alive": True},
+        ]
+    }
+    with patch.object(client, "sessions", return_value=fleet):
+        assert client.select_session("havoc", hostname="windows-host") == fleet["sessions"][1]
+        fleet["sessions"].append({"id": "duplicate", "backend": "havoc", "hostname": "windows-host", "is_alive": True})
+        assert client.select_session("havoc", hostname="windows-host") is None
+
+
+def test_stack_session_selection_does_not_treat_unknown_liveness_as_alive():
+    client = C2StackClient(endpoint="http://portal:8000")
+    with patch.object(
+        client,
+        "sessions",
+        return_value={"sessions": [{"id": "unknown", "backend": "havoc", "hostname": "host"}]},
+    ):
+        assert client.select_session("havoc") is None
+        assert client.select_session("havoc", alive_only=False)["id"] == "unknown"
 
 
 def test_stack_havoc_build_decodes_base64():
@@ -128,6 +154,46 @@ def test_stack_stage_bytes_multipart():
         assert kwargs["headers"]["Content-Type"].startswith("multipart/form-data; boundary=")
         assert b'name="file"; filename="test.o"' in kwargs["body"]
         assert b"CAFEBABE" in kwargs["body"]
+
+
+def test_stack_api_key_covers_json_multipart_and_binary_download(monkeypatch):
+    monkeypatch.setenv("C2STACK_API_KEY", "portal-secret")
+    client = C2StackClient(endpoint="https://portal.example")
+    requests = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return b'{"ok":true,"agent_file_id":"f1"}'
+
+    def fake_urlopen(request, **_kwargs):
+        requests.append(request)
+        return Response()
+
+    with patch("redstrike.c2.stack.urlopen", side_effect=fake_urlopen):
+        client.status()
+        client.stage_bytes(b"CAFEBABE", "test.o")
+        client._get_bytes("/api/ops/mythic/payload/u1")
+
+    assert len(requests) == 3
+    for request in requests:
+        headers = {key.lower(): value for key, value in request.header_items()}
+        assert headers["x-api-key"] == "portal-secret"
+
+
+def test_stack_api_key_is_not_sent_over_remote_http(monkeypatch):
+    monkeypatch.setenv("C2STACK_API_KEY", "portal-secret")
+    client = C2StackClient(endpoint="http://portal.example:8000")
+    with patch("redstrike.c2.stack.urlopen") as send:
+        result = client.status()
+    assert result["ok"] is False
+    assert "use HTTPS" in result["error"]
+    send.assert_not_called()
 
 
 def test_stack_stage_file_missing(tmp_path: Path):
@@ -305,7 +371,8 @@ def test_orchestrator_auto_backend_falls_back_when_stack_down():
 # Core fixes (audit: C3 sticky approvals, M3 unknown gates)
 # ---------------------------------------------------------------------------
 
-def test_autonomous_auto_approvals_not_persisted(tmp_path: Path):
+def test_autonomous_auto_approvals_not_persisted(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("CADRE_ROOT", str(tmp_path / "CADRE"))
     session = CampaignSession(
         "test-autonomous-approvals",
         beachhead="windows",

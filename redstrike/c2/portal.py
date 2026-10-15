@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import time
 from datetime import datetime, timezone
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from redstrike.c2.base import BaseC2Client
@@ -14,6 +16,20 @@ from redstrike.core.runner import redact_argv
 
 _DEFAULT_TIMEOUT = 30
 _POLL_INTERVAL = 5
+
+
+def _key_transport_allowed(endpoint: str) -> bool:
+    """Never send the operator key to a remote cleartext HTTP endpoint."""
+    parsed = urlsplit(endpoint)
+    if parsed.scheme.lower() != "http":
+        return True
+    host = (parsed.hostname or "").casefold()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 # Backends whose operator surface is the C2Stack Flight Control portal. The
 # frameworks with a direct operator protocol (sliver CLI, meridian CLI,
@@ -47,7 +63,8 @@ class PortalClient(BaseC2Client):
         (stage it with ``docker cp <assembly> c2stack-portal-1:/tmp/``) —
         the portal reads the file and ships it base64 (AssemblyInlineExecute).
       * The portal endpoint is unauthenticated and lab-local by design
-        (C2Stack binds it to the operator host); do not expose it.
+        in a keyless local setup. Set ``C2STACK_API_KEY`` when the portal
+        requires authentication; requests then carry ``X-API-Key``.
 
     The adapter is intentionally stdlib-only (urllib), like the mythic
     adapter, so C2 tasking adds no dependencies.
@@ -73,13 +90,17 @@ class PortalClient(BaseC2Client):
             or os.environ.get("C2STACK_PORTAL_URL")
             or "http://127.0.0.1:8000"
         ).rstrip("/")
+        self.api_key = os.environ.get("C2STACK_API_KEY")
         self.timeout_seconds = timeout_seconds
         self.wait_seconds = wait_seconds
         self.last_error: str | None = None
 
     # ------------------------------------------------------------------ HTTP
     def _get_json(self, path: str, timeout: int = _DEFAULT_TIMEOUT) -> dict[str, Any] | None:
-        req = Request(self.endpoint + path, method="GET")
+        if self.api_key and not _key_transport_allowed(self.endpoint):
+            return {"ok": False, "error": "refusing to send C2STACK_API_KEY over off-host HTTP; use HTTPS"}
+        headers = {"X-API-Key": self.api_key} if self.api_key else {}
+        req = Request(self.endpoint + path, headers=headers, method="GET")
         try:
             with urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -89,11 +110,16 @@ class PortalClient(BaseC2Client):
             return {"ok": False, "error": str(exc)}
 
     def _post_json(self, path: str, payload: dict[str, Any], timeout: int = 60) -> dict[str, Any] | None:
+        if self.api_key and not _key_transport_allowed(self.endpoint):
+            return {"ok": False, "error": "refusing to send C2STACK_API_KEY over off-host HTTP; use HTTPS"}
         body = json.dumps(payload).encode()
         req = Request(
             self.endpoint + path,
             data=body,
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                **({"X-API-Key": self.api_key} if self.api_key else {}),
+            },
             method="POST",
         )
         try:
@@ -217,19 +243,26 @@ class PortalClient(BaseC2Client):
             )
 
         expected_task_id = str(data.get("task_id") or (data.get("result") or {}).get("task_id") or "")
+        if not expected_task_id:
+            return CommandResult(
+                command=redact_argv(display_cmd),
+                return_code=2,
+                stdout="",
+                stderr="portal did not return an Adaptix task ID; refusing to attribute unrelated task output",
+                duration_seconds=time.monotonic() - started,
+            )
         deadline = started + max(timeout_seconds, 10)
         while time.monotonic() < deadline:
             for task in self._adaptix_tasks(session_id):
                 task_id = str(task.get("a_task_id") or "")
                 if not task_id:
                     continue
-                if expected_task_id:
-                    if task_id != expected_task_id:
-                        continue
-                elif task_id in known_ids:
+                if task_id != expected_task_id or task_id in known_ids:
                     continue
                 status = str(task.get("a_status") or "").lower()
                 if status in ("queued", "pending", "running"):
+                    continue
+                if task.get("a_completed") is not True and status not in ("complete", "completed", "failed", "error"):
                     continue
                 out = str(task.get("a_text") or task.get("a_message") or "")
                 err = str(task.get("a_error") or "")

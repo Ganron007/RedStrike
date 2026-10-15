@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from redstrike.runtime.filelock import EngagementFileLock, atomic_write
+
 logger = logging.getLogger(__name__)
 
 
@@ -108,21 +110,21 @@ def save_queue(path: Path, queue: TeardownQueue) -> None:
             for action in queue.all_actions
         ]
     }
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    with EngagementFileLock(path.parent):
+        atomic_write(path, json.dumps(payload, indent=2) + "\n")
 
 
 def load_queue(path: Path) -> TeardownQueue:
     path = Path(path)
     queue = TeardownQueue()
-    if not path.is_file():
-        return queue
-    try:
-        payload: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, OSError) as exc:
-        logger.warning("teardown queue %s unreadable (%s); starting empty", path, exc)
-        return queue
+    with EngagementFileLock(path.parent):
+        if not path.is_file():
+            return queue
+        try:
+            payload: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError) as exc:
+            logger.warning("teardown queue %s unreadable (%s); starting empty", path, exc)
+            return queue
     for item in payload.get("actions") or []:
         if not isinstance(item, dict) or not item.get("name"):
             continue

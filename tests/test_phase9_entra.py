@@ -279,8 +279,11 @@ def test_cloud_node_scope_enforcement_in_orchestrator(tmp_path: Path) -> None:
     from redstrike.runtime.orchestrator import CampaignOrchestrator
 
     class StubRunner:
+        calls = 0
+
         def run(self, argv, **kwargs) -> CommandResult:
             # Never touches a real binary: the scope gate decides BEFORE this runs.
+            self.calls += 1
             return CommandResult(
                 command=list(argv), return_code=0, stdout="CLOUD_1_OK\n", stderr="", duration_seconds=0.0,
             )
@@ -293,9 +296,11 @@ def test_cloud_node_scope_enforcement_in_orchestrator(tmp_path: Path) -> None:
         "    path: linux\n"
         "    beachheads: [linux]\n"
         "    title: entra probe\n"
-        "    intent: entra.account_show\n"
+        "    intent: entra.az_login\n"
         "    intent_args:\n"
-        "      tenant: fabrikam.onmicrosoft.com\n",
+        "      tenant: fabrikam.onmicrosoft.com\n"
+        "      app_id: app-id\n"
+        "      secret: test-secret\n",
         encoding="utf-8",
     )
 
@@ -325,6 +330,7 @@ def test_cloud_node_scope_enforcement_in_orchestrator(tmp_path: Path) -> None:
     results = allowed.run("9", dry_run=False, stop_on_hitl=False)
     assert results[0].skipped is False
     assert results[0].verified is True
+    assert allowed.runner.calls == 1
 
     # Tenant NOT allowed → blocked with the tenant named.
     denied = CampaignOrchestrator(
@@ -339,6 +345,49 @@ def test_cloud_node_scope_enforcement_in_orchestrator(tmp_path: Path) -> None:
     results = denied.run("9", dry_run=False, stop_on_hitl=False)
     assert results[0].skipped is True
     assert "fabrikam.onmicrosoft.com" in (results[0].skip_reason or "")
+
+
+def test_cloud_scope_rejects_tenant_labels_ignored_by_entra_builder(tmp_path: Path) -> None:
+    from redstrike.core.models import CommandResult
+    from redstrike.runtime.beachhead import Beachhead
+    from redstrike.runtime.orchestrator import CampaignOrchestrator
+
+    class RecordingRunner:
+        calls = 0
+
+        def run(self, argv, **kwargs) -> CommandResult:
+            self.calls += 1
+            return CommandResult(
+                command=list(argv), return_code=0, stdout="ok", stderr="", duration_seconds=0.0,
+            )
+
+    graph = tmp_path / "unbound-entra.yaml"
+    graph.write_text(
+        "version: 1\nname: unbound-entra\nnodes:\n"
+        "  - id: AMBIENT-1\n"
+        "    phase: 9\n"
+        "    path: linux\n"
+        "    beachheads: [linux]\n"
+        "    title: ambient Azure account read\n"
+        "    intent: entra.account_show\n"
+        "    intent_args: {tenant: contoso.onmicrosoft.com}\n",
+        encoding="utf-8",
+    )
+    runner = RecordingRunner()
+    orch = CampaignOrchestrator(
+        engagement_id="unbound-entra",
+        beachhead=Beachhead.LINUX,
+        automation_root=tmp_path,
+        graph_path=graph,
+        ledger_root=tmp_path / "ledgers",
+        scope_policy=ScopePolicy(allowed_tenants=["contoso.onmicrosoft.com"]),
+        runner=runner,
+    )
+
+    result = orch.run("9", dry_run=False, stop_on_hitl=False)
+    assert result[0].skipped is True
+    assert "typed builder consumes" in (result[0].skip_reason or "")
+    assert runner.calls == 0
 
 
 # ---------------------------------------------------------------------------
@@ -422,7 +471,8 @@ def test_orchestrator_parses_jwt_into_token_credential(tmp_path: Path) -> None:
         "    path: linux\n"
         "    beachheads: [linux]\n"
         "    title: token step\n"
-        "    intent: entra.account_show\n"
+        "    intent: entra.az_login\n"
+        "    intent_args: {tenant: contoso.onmicrosoft.com, app_id: app-id, secret: app-secret}\n"
         "    produces_cred: graph_token\n",
         encoding="utf-8",
     )
@@ -441,6 +491,7 @@ def test_orchestrator_parses_jwt_into_token_credential(tmp_path: Path) -> None:
         automation_root=tmp_path,
         graph_path=graph,
         ledger_root=tmp_path / "ledgers",
+        scope_policy=ScopePolicy(allowed_tenants=["contoso.onmicrosoft.com"]),
         runner=StubRunner(),
     )
     results = orch.run("1", dry_run=False, stop_on_hitl=False)

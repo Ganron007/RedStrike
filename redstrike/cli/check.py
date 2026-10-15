@@ -456,7 +456,7 @@ def run_check(
                 "--operator linux --engage demo --graph examples/campaign-graph.m1.yaml "
                 "--seed examples/seed.example.json --automation-root examples/automation"
             ),
-            "Live standalone --execute needs PATH tools plus HITL. Lab: --ungated --scope (no HITL).",
+            "Standalone --execute retains HITL even with --ungated --scope; CADRE_ROOT opts into integration. REDSTRIKE_REQUIRE_HITL=1 forces HITL there too.",
         ],
     }
     if as_json:

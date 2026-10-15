@@ -1,15 +1,31 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import uuid
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 _DEFAULT_TIMEOUT = 30
 _BUILD_TIMEOUT = 330  # adaptix compiles synchronously server-side (up to 300s)
+
+
+def _key_transport_allowed(endpoint: str) -> bool:
+    """Never send the operator key to a remote cleartext HTTP endpoint."""
+    parsed = urlsplit(endpoint)
+    if parsed.scheme.lower() != "http":
+        return True
+    host = (parsed.hostname or "").casefold()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 #: Portal backend names as the Flight Control API spells them.
 STACK_BACKENDS = ("meridian", "mythic", "havoc", "adaptix", "sliver")
@@ -55,6 +71,7 @@ class C2StackClient:
             or os.environ.get("C2STACK_PORTAL_URL")
             or "http://127.0.0.1:8000"
         ).rstrip("/")
+        self.api_key = os.environ.get("C2STACK_API_KEY")
         self.timeout_seconds = timeout_seconds
 
     # ---------------------------------------------------------------- HTTP
@@ -68,7 +85,11 @@ class C2StackClient:
         headers: dict[str, str] | None = None,
         timeout: int | None = None,
     ) -> dict[str, Any]:
+        if self.api_key and not _key_transport_allowed(self.endpoint):
+            return {"ok": False, "error": "refusing to send C2STACK_API_KEY over off-host HTTP; use HTTPS"}
         all_headers = {"Content-Type": "application/json"} if payload is not None else {}
+        if self.api_key:
+            all_headers["X-API-Key"] = self.api_key
         if headers:
             all_headers.update(headers)
         data = body if body is not None else (
@@ -93,7 +114,10 @@ class C2StackClient:
         return self._request_json("POST", path, payload, timeout=timeout)
 
     def _get_bytes(self, path: str, timeout: int | None = None) -> tuple[bytes | None, str | None]:
-        req = Request(self.endpoint + path, method="GET")
+        if self.api_key and not _key_transport_allowed(self.endpoint):
+            return None, "refusing to send C2STACK_API_KEY over off-host HTTP; use HTTPS"
+        headers = {"X-API-Key": self.api_key} if self.api_key else {}
+        req = Request(self.endpoint + path, headers=headers, method="GET")
         try:
             with urlopen(req, timeout=timeout or self.timeout_seconds) as resp:
                 return resp.read(), None
@@ -143,14 +167,14 @@ class C2StackClient:
         data = self.sessions(backend=backend)
         candidates = data.get("sessions", []) if isinstance(data, dict) else []
         if alive_only:
-            candidates = [s for s in candidates if s.get("is_alive", True)]
+            candidates = [s for s in candidates if s.get("is_alive") is True]
         if hostname:
-            lowered = hostname.lower()
+            expected = hostname.strip().rstrip(".").casefold()
             candidates = [
                 s for s in candidates
-                if lowered in str(s.get("hostname", "")).lower()
+                if str(s.get("hostname", "")).strip().rstrip(".").casefold() == expected
             ]
-        return candidates[0] if candidates else None
+        return candidates[0] if len(candidates) == 1 else None
 
     def probe_redirector(
         self,

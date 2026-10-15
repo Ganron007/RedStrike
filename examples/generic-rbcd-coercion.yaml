@@ -12,7 +12,7 @@ nodes:
     intent: "coerce.spoolsample"
     intent_args:
       target: "dc01.example.lab"
-      listener: "10.10.10.5"
+      listener: "198.51.100.5"
       domain: "example.lab"
     produces_cred: "coerced_auth"
     hitl_gate: null

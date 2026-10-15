@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json as _json
 import os
@@ -11,7 +12,7 @@ from typing import Any
 from redstrike.c2 import get_c2_client
 from redstrike.core.env import unmsys
 from redstrike.core.manifest import TOOL_MANIFEST, probe_tool_version
-from redstrike.core.models import C2Backend, CallKind, CallSpec
+from redstrike.core.models import C2Backend, C2TaskType, CallKind, CallSpec
 from redstrike.core.policy import ScopePolicy, load_scope_policy
 from redstrike.core.runner import CommandRunner, linux_container, linux_ssh_base, redact_argv
 from redstrike.core.secrets import extract_secrets, scrub_output
@@ -23,7 +24,9 @@ from redstrike.runtime.beachhead import (
     OperatorMode,
     StepPlan,
 )
+from redstrike.runtime.filelock import EngagementTransaction
 from redstrike.runtime.graph import (
+    CLOUD_TARGET_ARG_KEYS,
     CampaignGraph,
     CampaignNode,
     collect_cloud_targets,
@@ -313,6 +316,17 @@ class CampaignOrchestrator:
                 else None
             )
         )
+        self._c2_clients: dict[C2Backend, Any] = {}
+        initial_c2_client = getattr(self.runner, "c2_client", None)
+        if initial_c2_client is not None:
+            initial_backend = getattr(initial_c2_client, "backend", self.c2_backend)
+            try:
+                initial_backend = C2Backend(initial_backend)
+            except (TypeError, ValueError):
+                initial_backend = self.c2_backend
+            self._c2_clients[initial_backend] = initial_c2_client
+        if hasattr(self.runner, "c2_client"):
+            self.runner.c2_client_factory = self._c2_client_for_backend
         self.allow_stage = allow_stage or self.state.allow_stage
         if isinstance(branches, set):
             self.branches = branches or {"spine"}
@@ -329,9 +343,33 @@ class CampaignOrchestrator:
         )
 
     def _hitl_active(self) -> bool:
-        if self.scope_policy and getattr(self.scope_policy, "ungated", False):
-            return False
         return hitl_required(self.profile, policy=self.scope_policy)
+
+    def _c2_endpoint_for_backend(self, backend: C2Backend) -> str | None:
+        """Return the campaign override only for its backend or shared portal."""
+        if backend == self.c2_backend:
+            return self.c2_endpoint
+        portal_backends = {C2Backend.HAVOC, C2Backend.ADAPTIX}
+        if (
+            backend in portal_backends
+            and (self.c2_backend in portal_backends or self.c2_backend_auto)
+        ):
+            return self.c2_endpoint
+        return None
+
+    def _c2_client_for_backend(self, backend: C2Backend) -> Any:
+        """Reuse one adapter for both scope lookup and task dispatch."""
+        client = self._c2_clients.get(backend)
+        if client is not None:
+            client_backend = getattr(client, "backend", backend)
+            try:
+                if C2Backend(client_backend) == backend:
+                    return client
+            except (TypeError, ValueError):
+                pass
+        client = get_c2_client(backend, endpoint=self._c2_endpoint_for_backend(backend))
+        self._c2_clients[backend] = client
+        return client
 
     def parse_phases(self, phase_spec: str):
         return parse_phase_filter(phase_spec)
@@ -496,6 +534,11 @@ class CampaignOrchestrator:
             return text.split(":")[0]
         return text
 
+    @classmethod
+    def _normalize_host(cls, val: str | None) -> str:
+        """Normalize an exact host identity without accepting substring aliases."""
+        return cls._clean_host(val).strip().rstrip(".").casefold()
+
     def _resolve_session_id(self, target: str | None = None) -> str | None:
         """Resolve live session id matching the intended target host and scope."""
         client = self.runner.c2_client
@@ -513,7 +556,7 @@ class CampaignOrchestrator:
                     except PermissionError:
                         continue
                 if target:
-                    if host and (target.lower() in host.lower() or host.lower() in target.lower()):
+                    if host and self._normalize_host(host) == self._normalize_host(target):
                         candidates.append(str(s.id))
                 else:
                     candidates.append(str(s.id))
@@ -558,7 +601,18 @@ class CampaignOrchestrator:
             if picked is not None:
                 self.c2_backend = picked
         if self.runner.c2_client is None:
-            self.runner.c2_client = get_c2_client(self.c2_backend, endpoint=self.c2_endpoint)
+            adapter_endpoint = self.c2_endpoint
+            if self.c2_backend_auto and self.c2_backend not in (
+                C2Backend.HAVOC,
+                C2Backend.ADAPTIX,
+            ):
+                # In auto mode c2_endpoint configures fleet discovery. Direct
+                # adapters use their own server/CLI configuration after a
+                # backend is selected.
+                adapter_endpoint = None
+            self.runner.c2_client = get_c2_client(
+                self.c2_backend, endpoint=adapter_endpoint
+            )
         self.router.c2_backend = self.c2_backend
         if not self.c2_session_id:
             self.c2_session_id = self._resolve_session_id()
@@ -629,7 +683,9 @@ class CampaignOrchestrator:
                 return f"when.cred not met: credential '{cred_name}' missing from ledger"
         return None
 
-    def _scope_block_reason(self, node: CampaignNode) -> str | None:
+    def _scope_block_reason(
+        self, node: CampaignNode, plan: StepPlan | None = None
+    ) -> str | None:
         """Target-scope gate for live execution (declared targets only).
 
         Host targets come from the node's `target`/`targets` and target-like
@@ -639,6 +695,22 @@ class CampaignOrchestrator:
         be scope-checked. Fail closed: a policy that cannot check targets
         (none configured / empty allow-lists) blocks the node.
         """
+        if node.intent and node.intent.startswith("entra."):
+            if plan is None or plan.intent != node.intent:
+                return (
+                    f"Entra intent '{node.intent}' cannot be scope-bound when its typed "
+                    "builder is bypassed"
+                )
+            args = node.intent_args or {}
+            accepted = self.intents.accepted_argument_names(node.intent)
+            if not any(
+                key in accepted and args.get(key) not in (None, "")
+                for key in CLOUD_TARGET_ARG_KEYS
+            ):
+                return (
+                    f"Entra intent '{node.intent}' must pass an explicit tenant argument "
+                    "that its typed builder consumes"
+                )
         targets = collect_scope_targets(node)
         cloud_targets = collect_cloud_targets(node)
         policy = self.scope_policy
@@ -652,7 +724,7 @@ class CampaignOrchestrator:
                 )
                 if not is_local:
                     return f"node {node.id} has no declared targets under require_scope policy"
-            return None
+            return self._c2_session_scope_block_reason(plan)
         if policy is None:
             return (
                 "live execution against target(s) "
@@ -683,23 +755,88 @@ class CampaignOrchestrator:
                 policy.assert_cloud_scope(tenant)
             except PermissionError as exc:
                 return str(exc)
+        return self._c2_session_scope_block_reason(plan)
+
+    def _c2_session_scope_block_reason(self, plan: StepPlan | None) -> str | None:
+        """Check the live C2 session selected by a graph intent against scope."""
+        spec = plan.call_spec if plan is not None else None
+        if (
+            spec is None
+            or spec.kind != CallKind.C2
+            or spec.c2_task_type == C2TaskType.LIST_SESSIONS
+        ):
+            return None
+        policy = self.scope_policy
+        if policy is None or not (
+            policy.allowed_targets or policy.allowed_domains or policy.require_scope
+        ):
+            return "live C2 tasking requires an explicit target scope policy"
+        if not spec.session_id:
+            return "live C2 tasking requires an explicit session_id"
+
+        backend = spec.c2_backend or self.c2_backend
+
+        def session_value(row: Any, name: str) -> Any:
+            return row.get(name) if isinstance(row, dict) else getattr(row, name, None)
+
+        try:
+            if backend in (C2Backend.HAVOC, C2Backend.ADAPTIX):
+                from redstrike.c2.stack import C2StackClient
+
+                fleet = C2StackClient(
+                    endpoint=self._c2_endpoint_for_backend(backend)
+                ).sessions(backend=backend.value)
+                health = (fleet.get("backends") or {}).get(backend.value, {}) if isinstance(fleet, dict) else {}
+                if not isinstance(fleet, dict) or not isinstance(health, dict) or health.get("ok") is not True:
+                    return f"unable to verify C2 session '{spec.session_id}' for backend '{backend.value}'"
+                rows = fleet.get("sessions")
+                if not isinstance(rows, list):
+                    return f"unable to verify C2 session '{spec.session_id}' for backend '{backend.value}'"
+                matches = [
+                    row for row in rows
+                    if isinstance(row, dict)
+                    and str(row.get("id", "")) == str(spec.session_id)
+                    and row.get("backend") == backend.value
+                    and row.get("is_alive") is True
+                ]
+            else:
+                client = self._c2_client_for_backend(backend)
+                rows = client.list_sessions()
+                if getattr(client, "last_error", None):
+                    return f"unable to verify C2 session '{spec.session_id}' for backend '{backend.value}'"
+                matches = [
+                    row for row in rows
+                    if str(getattr(row, "id", "")) == str(spec.session_id)
+                    and str(getattr(getattr(row, "backend", ""), "value", getattr(row, "backend", "")))
+                    == backend.value
+                    and getattr(row, "is_alive", False) is True
+                ]
+        except Exception as exc:  # noqa: BLE001 - failed identity lookup blocks dispatch
+            return f"unable to verify C2 session '{spec.session_id}': {exc}"
+
+        if len(matches) != 1:
+            return (
+                f"C2 session '{spec.session_id}' is missing, inactive, ambiguous, "
+                f"or belongs to another backend ('{backend.value}')"
+            )
+        session = matches[0]
+        hostname = session_value(session, "hostname")
+        if not hostname or str(hostname).strip().casefold() in {"?", "unknown", "n/a"}:
+            hostname = session_value(session, "remote_address")
+        host = self._clean_host(str(hostname or ""))
+        if not host or host.casefold() in {"?", "unknown", "n/a"}:
+            return f"C2 session '{spec.session_id}' has no verifiable host identity"
+        try:
+            policy.assert_target_in_scope(host)
+            if spec.c2_task_type == C2TaskType.PSEXEC and spec.args:
+                policy.assert_target_in_scope(str(spec.args[0]))
+        except PermissionError as exc:
+            return str(exc)
         return None
 
     def _node_fingerprint(self, node: CampaignNode) -> str:
-        data = {
-            "id": node.id,
-            "title": node.title,
-            "phase": str(node.phase),
-            "script": node.script,
-            "intent": node.intent,
-            "intent_args": node.intent_args,
-            "targets": list(node.targets),
-            "success_marker": node.success_marker,
-            "success_json": node.success_json,
-            "fail_patterns": list(node.fail_patterns),
-            "expected_errors": list(node.expected_errors),
-            "depends_on": list(node.depends_on),
-        }
+        data = dataclasses.asdict(node)
+        data["phase"] = str(node.phase)
         return hashlib.sha256(_json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
 
     def _record_completed(self, node: CampaignNode, finished_at: str | None) -> None:
@@ -853,7 +990,11 @@ class CampaignOrchestrator:
         self.record_replay = self.record_replay if record_replay is None else record_replay
         self.replay_mode = self.replay_mode if replay_mode is None else replay_mode
         self.allow_drift = allow_drift
-        self._resolve_c2()
+        # A preview must remain local and side-effect free. Resolving an
+        # automatic session can invoke a configured adapter (including a CLI)
+        # before per-node scope checks, so only do it for live runs.
+        if not dry_run:
+            self._resolve_c2()
         self.state.last_phase = phase_spec
         self.state.status = "running"
         pending: str | None = None
@@ -1010,6 +1151,33 @@ class CampaignOrchestrator:
                     break
                 continue
 
+            if (
+                not dry_run
+                and node.hitl_gate
+                and not self._hitl_active()
+                and not (self.scope_policy and self.scope_policy.allow_high_risk)
+            ):
+                reason = (
+                    f"node {node.id} requires allow_high_risk=true when HITL is disabled "
+                    "(CADRE integration); set REDSTRIKE_REQUIRE_HITL=1 to require approval"
+                )
+                self._push(results,
+                    _step(
+                        _blocked_plan(
+                            node, self.beachhead, default_path,
+                            mechanism="high-risk-policy", operator=self.operator,
+                        ),
+                        node,
+                        dry_run=dry_run,
+                        skipped=True,
+                        skip_reason=reason,
+                        error=reason,
+                    )
+                )
+                outcomes[node.id] = "skipped"
+                stopped_by = f"high-risk policy block on {node.id}: {reason}"
+                break
+
             try:
                 if node.requires_cred:
                     self.ledger.require(node.requires_cred)
@@ -1082,7 +1250,7 @@ class CampaignOrchestrator:
                 outcomes[node.id] = "dry_run"
                 continue
 
-            scope_reason = self._scope_block_reason(node)
+            scope_reason = self._scope_block_reason(node, plan)
             if scope_reason:
                 # Fail closed: block the node AND stop — continuing past an
                 # out-of-scope target would defeat the scope policy.
@@ -1158,33 +1326,40 @@ class CampaignOrchestrator:
                 stdout=completed.stdout,
                 stderr=completed.stderr,
             )
-            if outcome.verified:
-                outcomes[node.id] = "verified"
-                self._record_completed(node, finished)
-                self._record_attempt(node, verified=True)
-                if node.produces_cred and not self.ledger.has(node.produces_cred):
-                    # Parse REAL credential material out of the step output;
-                    # fall back to an honest placeholder when nothing parsed.
-                    self.ledger.put(
-                        self._ledger_credential_from_output(node, completed.stdout, completed.stderr)
-                    )
-                if node.teardown and node.teardown.get("command"):
-                    self.teardown.register(
-                        name=node.id,
-                        target=",".join(collect_scope_targets(node)) or "-",
-                        command=list(node.teardown["command"]),
-                        description=str(node.teardown.get("description", "")),
-                    )
-                    save_teardown_queue(self.store.dir / "teardown.json", self.teardown)
-                    self.activity.emit(
-                        "teardown_registered",
-                        engagement_id=self.engagement_id,
-                        node_id=node.id,
-                        description=str(node.teardown.get("description", "")),
-                    )
-            else:
-                outcomes[node.id] = "unverified"
-                self._record_attempt(node, verified=False)
+            teardown_registered = False
+            with EngagementTransaction(self.store.dir):
+                if outcome.verified:
+                    outcomes[node.id] = "verified"
+                    self._record_completed(node, finished)
+                    self._record_attempt(node, verified=True)
+                    if node.produces_cred and not self.ledger.has(node.produces_cred):
+                        # Parse REAL credential material out of the step output;
+                        # fall back to an honest placeholder when nothing parsed.
+                        self.ledger.put(
+                            self._ledger_credential_from_output(
+                                node, completed.stdout, completed.stderr
+                            )
+                        )
+                    if node.teardown and node.teardown.get("command"):
+                        self.teardown.register(
+                            name=node.id,
+                            target=",".join(collect_scope_targets(node)) or "-",
+                            command=list(node.teardown["command"]),
+                            description=str(node.teardown.get("description", "")),
+                        )
+                        save_teardown_queue(self.store.dir / "teardown.json", self.teardown)
+                        teardown_registered = True
+                else:
+                    outcomes[node.id] = "unverified"
+                    self._record_attempt(node, verified=False)
+                self.store.save(self.state)
+            if teardown_registered:
+                self.activity.emit(
+                    "teardown_registered",
+                    engagement_id=self.engagement_id,
+                    node_id=node.id,
+                    description=str(node.teardown.get("description", "")),
+                )
             if self.record_replay and not self.replay_mode:
                 self._replay_record(node, command, completed)
             step = _step(

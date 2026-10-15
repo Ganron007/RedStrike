@@ -3,7 +3,7 @@
 RedStrike is a modular, policy-gated Active Directory, ADCS, and Hybrid Identity assessment framework. It provides two complementary execution models with native **[C2Stack](https://github.com/Ganron007/C2Stack)** in-memory post-exploitation support:
 
 1. **Deterministic DAG Graph Engine** — Executes structured, repeatable YAML attack graphs with `depends_on` dependency gates (topological ordering, cycle validation), `when` conditions (`verified`/`unverified`/`cred`), fail-closed verification, and dual-mode dispatch (Direct vs C2-Enabled).
-2. **Autonomous LLM Agent Interface (FastMCP / REST API)** — Connects AI models (Claude, GPT-4o, Cursor, Cline) to explore and chain Active Directory attack paths dynamically via typed tool intents, BloodHound graph queries, and live C2 session orchestration (`c2_execute_assembly`, `c2_shell`, `c2_psexec`).
+2. **Agent-Directed LLM Mode (FastMCP / REST API)** — An external AI model (Claude, GPT, Cursor, Cline) chooses and chains campaign, typed-intent, and C2 tools over multiple steps. RedStrike supplies the tool interface and policy enforcement; it does not bundle the model. RedStrike does not ship a BloodHound/Neo4j connector; `/bloodhound/query` returns HTTP 501.
 
 ---
 
@@ -30,10 +30,10 @@ RedStrike is a modular, policy-gated Active Directory, ADCS, and Hybrid Identity
   - `generic-privilege-escalation.yaml`: Multi-hop attack chain from initial discovery to Shadow Credentials, ESC4 template ACL takeover, and DRS DCSync.
   - `generic-rbcd-coercion.yaml`: Modern lateral movement chaining MS-RPRN coercion, LDAPS NTLM relaying, Rubeus S4U RBCD ticket impersonation, and SMB execution.
 
-### 1B. Autonomous LLM Agent (FastMCP / REST API)
+### 1B. Agent-Directed LLM Mode (FastMCP / REST API)
 - **Interface:** FastMCP protocol (`redstrike-mcp`) and REST API (`redstrike-api`).
 - **Capabilities Exposed to AI Models:**
-  - `bloodhound_query`: Executes parameterized Cypher queries against BloodHound Neo4j databases.
+  - `bloodhound_query`: Compatibility stub that returns HTTP 501; no BloodHound/Neo4j connector ships with RedStrike.
   - `recommend_next_steps`: Heuristic graph-based suggestions for reachable Active Directory privilege paths.
   - `execute_intent`: Atomic execution of typed tool intents (`certipy.find`, `rubeus.s4u`, `coerce.spoolsample`, `impacket.secretsdump`, `kerbrute.spray`, `bloodyad.get_object`).
 - **Safety Boundary:** AI agents cannot pass arbitrary shell commands. Every request is parsed as a typed Pydantic intent validated by the policy engine.
@@ -56,11 +56,16 @@ Every operation—whether invoked via CLI graph or MCP agent—must pass through
   - **`cloud_takeover`**: Entra/cloud identity takeover.
 - Approval command: `redstrike graph approve --gate <name> --engage <id>`.
 
-### Profile 2: `AUTONOMOUS` (Unrestricted AI Agency under Scope)
+### Profile 2: `AUTONOMOUS` (AI Agency under Scope)
 - Enables all engagement modes (`observe`, `assess`, `validate`, `report`).
-- High-risk pauses are lifted, allowing AI agents to explore multi-hop attack graphs autonomously.
+- Standalone execution keeps graph HITL gates active. CADRE integration (`CADRE_ROOT` set) can omit approval prompts; high-risk graph nodes still require `allow_high_risk: true` in the scope policy, and `REDSTRIKE_REQUIRE_HITL=1` forces approval prompts in either mode.
 - **Strict Scope Boundary:** Enforces `scope.yaml` IP/CIDRs and allowed domain suffixes. Any request outside the defined scope is immediately rejected with a fail-closed policy exception.
 - Target-level concurrency limits and cooldown rate-limits prevent Domain Controller lockouts and operational disruption.
+
+### Assessment Goal vs Scope
+The goal defines the result that ends an assessment; the scope defines the assets the operator authorizes. “Run until compromise” describes an objective, not a scope boundary. Deterministic graphs and external LLM/API clients must remain inside the same explicit policy boundary and stopping condition.
+
+The current cloud policy checks Entra tenant identifiers and cloud-domain strings. It has no allowlist for Azure subscription IDs, resource groups, or individual resources. `entra.graph_query` accepts a URL that may address Microsoft Graph or Azure Resource Manager, so a tenant string does not constrain management-plane resources. The current guard does not safely scope Azure resource-plane operations; do not use them until the request target and authenticated tenant/subscription/resource are bound and checked by policy.
 
 ---
 

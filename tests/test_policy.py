@@ -27,6 +27,14 @@ def test_policy_blocks_out_of_scope_target() -> None:
         )
 
 
+def test_domain_only_scope_checks_target_hostname() -> None:
+    policy = ScopePolicy(allowed_domains=["corp.example"])
+    policy.assert_target_in_scope("dc01.corp.example")
+
+    with pytest.raises(PermissionError, match="outside allowed scope"):
+        policy.assert_target_in_scope("dc01.attacker.example")
+
+
 def test_policy_blocks_high_risk_action_by_default() -> None:
     policy = ScopePolicy()
 

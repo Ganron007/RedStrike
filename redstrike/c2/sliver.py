@@ -153,6 +153,7 @@ class SliverClient(BaseC2Client):
         timeout_seconds: int = 120,
         shell_path: str | None = None,
     ) -> None:
+        self.backend = C2Backend.SLIVER
         self.endpoint = endpoint
         self.config_path = Path(config_path) if config_path else None
         self.sliver_binary = sliver_binary
