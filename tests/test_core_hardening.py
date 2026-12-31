@@ -827,7 +827,10 @@ def test_service_persists_evidence_and_findings(tmp_path: Path, monkeypatch) -> 
     assert "$krb5tgs$" not in markdown  # raw output scrubbed in the report
 
     raw = load_engagement_bundle("ev-eng", root=tmp_path / "engagements", include_secrets=True)
-    assert "$krb5tgs$" in raw["evidence"][0]["raw_output"]
+    # The service scrubs EvidenceRecord.raw_output at capture time (DES-03);
+    # include_secrets cannot recover material that was never persisted.
+    assert "$krb5tgs$" not in raw["evidence"][0]["raw_output"]
+    assert "[REDACTED:kerberoast]" in raw["evidence"][0]["raw_output"]
 
 
 def test_stale_evidence_stores_merge_findings_and_failed_replace_preserves_file(

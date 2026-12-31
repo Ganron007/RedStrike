@@ -267,6 +267,7 @@ class CampaignOrchestrator:
     ) -> None:
         self.engagement_id = engagement_id
         self.profile = profile
+        self.replay_mode = replay_mode
         self.beachhead = Beachhead(beachhead)
         self.operator = OperatorMode(operator)
         self.automation_root = Path(automation_root)
@@ -275,11 +276,22 @@ class CampaignOrchestrator:
         self.graph: CampaignGraph = load_campaign_graph(resolved)
         self.ledger = CredentialLedger(engagement_id, root=ledger_root)
         self.store = EngagementStore(engagement_id, root=ledger_root)
-        self.state = engagement_state or self.store.get_or_create(
-            beachhead=self.beachhead.value,
-            allow_stage=allow_stage,
-            operator=self.operator.value,
-        )
+        if engagement_state is not None:
+            self.state = engagement_state
+        elif replay_mode:
+            # Evaluation replay must never create files in the live engagement.
+            self.state = self.store.load() or EngagementState(
+                engagement_id=engagement_id,
+                beachhead=self.beachhead.value,
+                operator=self.operator.value,
+                allow_stage=allow_stage,
+            )
+        else:
+            self.state = self.store.get_or_create(
+                beachhead=self.beachhead.value,
+                allow_stage=allow_stage,
+                operator=self.operator.value,
+            )
         self.c2_enabled = c2_enabled or (self.beachhead is Beachhead.SESSION)
         self.c2_backend_auto = (
             isinstance(c2_backend, str) and c2_backend.strip().lower() == "auto"
@@ -296,7 +308,6 @@ class CampaignOrchestrator:
         self.resume = resume
         self.stop_on_failure = stop_on_failure
         self.record_replay = record_replay
-        self.replay_mode = replay_mode
         self.allow_drift = allow_drift
         self._tool_version_cache: dict[str, str | None] = {}
         self.teardown = load_teardown_queue(self.store.dir / "teardown.json")
@@ -932,6 +943,7 @@ class CampaignOrchestrator:
         """Drop completion/attempt records for the selected nodes (`--rerun`)."""
         cleared = 0
         for node in nodes:
+            self.state._invalidated_nodes.add(node.id)
             if self.state.completed_nodes.pop(node.id, None) is not None:
                 cleared += 1
             self.state.attempted_nodes.pop(node.id, None)
@@ -1075,6 +1087,7 @@ class CampaignOrchestrator:
                 if prior_fp and prior_fp != expected_fp and not self.allow_drift:
                     # Node definition drifted since prior run; invalidate completion record
                     self.state.completed_nodes.pop(node.id, None)
+                    self.state._invalidated_nodes.add(node.id)
                 else:
                     reason = f"already verified at {prior.get('verified_at', '?')} (resume)"
                     self._push(results, 
@@ -1327,18 +1340,19 @@ class CampaignOrchestrator:
                 stderr=completed.stderr,
             )
             teardown_registered = False
-            with EngagementTransaction(self.store.dir):
+            if self.replay_mode:
+                # Replay is evaluation-only: update in-memory outcomes/state but
+                # never write state.json, creds.json, or teardown.json.
                 if outcome.verified:
                     outcomes[node.id] = "verified"
                     self._record_completed(node, finished)
                     self._record_attempt(node, verified=True)
                     if node.produces_cred and not self.ledger.has(node.produces_cred):
-                        # Parse REAL credential material out of the step output;
-                        # fall back to an honest placeholder when nothing parsed.
                         self.ledger.put(
                             self._ledger_credential_from_output(
                                 node, completed.stdout, completed.stderr
-                            )
+                            ),
+                            persist=False,
                         )
                     if node.teardown and node.teardown.get("command"):
                         self.teardown.register(
@@ -1347,12 +1361,36 @@ class CampaignOrchestrator:
                             command=list(node.teardown["command"]),
                             description=str(node.teardown.get("description", "")),
                         )
-                        save_teardown_queue(self.store.dir / "teardown.json", self.teardown)
-                        teardown_registered = True
                 else:
                     outcomes[node.id] = "unverified"
                     self._record_attempt(node, verified=False)
-                self.store.save(self.state)
+            else:
+                with EngagementTransaction(self.store.dir):
+                    if outcome.verified:
+                        outcomes[node.id] = "verified"
+                        self._record_completed(node, finished)
+                        self._record_attempt(node, verified=True)
+                        if node.produces_cred and not self.ledger.has(node.produces_cred):
+                            # Parse REAL credential material out of the step output;
+                            # fall back to an honest placeholder when nothing parsed.
+                            self.ledger.put(
+                                self._ledger_credential_from_output(
+                                    node, completed.stdout, completed.stderr
+                                )
+                            )
+                        if node.teardown and node.teardown.get("command"):
+                            self.teardown.register(
+                                name=node.id,
+                                target=",".join(collect_scope_targets(node)) or "-",
+                                command=list(node.teardown["command"]),
+                                description=str(node.teardown.get("description", "")),
+                            )
+                            save_teardown_queue(self.store.dir / "teardown.json", self.teardown)
+                            teardown_registered = True
+                    else:
+                        outcomes[node.id] = "unverified"
+                        self._record_attempt(node, verified=False)
+                    self.store.save(self.state)
             if teardown_registered:
                 self.activity.emit(
                     "teardown_registered",
@@ -1406,7 +1444,8 @@ class CampaignOrchestrator:
         else:
             self.state.pending_gate = None
             self.state.status = "complete" if results else "idle"
-        self.store.save(self.state)
+        if not self.replay_mode:
+            self.store.save(self.state)
         self.activity.emit(
             "campaign_run_end",
             engagement_id=self.engagement_id,

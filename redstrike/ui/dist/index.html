@@ -88,14 +88,14 @@
       <span class="strip-label">GRAPH TEMPLATE:</span>
       <select id="presetGraphSelect" class="styled-select" title="Choose a bundled attack graph">
         <option value="">(Custom Path)</option>
-        <option value="examples/generic-ad-recon.yaml" selected>Active Directory Recon (generic-ad-recon.yaml)</option>
-        <option value="examples/generic-adcs-audit.yaml">ADCS Vulnerability Audit (generic-adcs-audit.yaml)</option>
-        <option value="examples/generic-privilege-escalation.yaml">Privilege Escalation (generic-privilege-escalation.yaml)</option>
-        <option value="examples/generic-rbcd-coercion.yaml">RBCD Coercion Chain (generic-rbcd-coercion.yaml)</option>
-        <option value="examples/generic-entra-recon.yaml">Entra ID Hybrid Recon (generic-entra-recon.yaml)</option>
-        <option value="examples/campaign-graph.m1.yaml">P1.0 Spine Campaign (campaign-graph.m1.yaml)</option>
+        <option value="redstrike/data/generic-ad-recon.yaml" selected>Active Directory Recon (generic-ad-recon.yaml)</option>
+        <option value="redstrike/data/generic-adcs-audit.yaml">ADCS Vulnerability Audit (generic-adcs-audit.yaml)</option>
+        <option value="redstrike/data/generic-privilege-escalation.yaml">Privilege Escalation (generic-privilege-escalation.yaml)</option>
+        <option value="redstrike/data/generic-rbcd-coercion.yaml">RBCD Coercion Chain (generic-rbcd-coercion.yaml)</option>
+        <option value="redstrike/data/generic-entra-recon.yaml">Entra ID Hybrid Recon (generic-entra-recon.yaml)</option>
+        <option value="redstrike/data/campaign-graph.m1.yaml">P1.0 Spine Campaign (campaign-graph.m1.yaml)</option>
       </select>
-      <input id="graphPath" class="path-input" placeholder="Graph path (e.g. examples/generic-ad-recon.yaml)" value="examples/generic-ad-recon.yaml" spellcheck="false">
+      <input id="graphPath" class="path-input" placeholder="Graph path (e.g. redstrike/data/generic-ad-recon.yaml)" value="redstrike/data/generic-ad-recon.yaml" spellcheck="false">
       <button id="btnLoadGraph" class="btn btn-primary" title="Load selected attack graph into DAG">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         Load Graph

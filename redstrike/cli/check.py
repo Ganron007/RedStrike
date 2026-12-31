@@ -31,7 +31,8 @@ from redstrike.core.policy import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-EXAMPLES = REPO_ROOT / "examples"
+DATA_DIR = REPO_ROOT / "redstrike" / "data"
+EXAMPLES_DIR = REPO_ROOT / "examples"
 
 # Operator binaries used by live --execute. Dry-run does not need them.
 _EXECUTE_TOOLS: tuple[tuple[tuple[str, ...], str, str], ...] = (
@@ -260,18 +261,18 @@ def collect_checks(*, scope_path: Path, ungated: bool = False) -> list[CheckItem
         CheckItem("redstrike", True, f"v{__version__} import ok"),
         CheckItem(
             "demo-graph",
-            (EXAMPLES / "campaign-graph.m1.yaml").is_file(),
-            str(EXAMPLES / "campaign-graph.m1.yaml"),
+            (DATA_DIR / "campaign-graph.m1.yaml").is_file(),
+            str(DATA_DIR / "campaign-graph.m1.yaml"),
         ),
         CheckItem(
             "demo-seed",
-            (EXAMPLES / "seed.example.json").is_file(),
-            str(EXAMPLES / "seed.example.json"),
+            (DATA_DIR / "seed.example.json").is_file(),
+            str(DATA_DIR / "seed.example.json"),
         ),
         CheckItem(
             "demo-automation",
-            (EXAMPLES / "automation" / "campaign-a" / "demo-recon.sh").is_file(),
-            str(EXAMPLES / "automation"),
+            (EXAMPLES_DIR / "automation" / "campaign-a" / "demo-recon.sh").is_file(),
+            str(EXAMPLES_DIR / "automation"),
         ),
         CheckItem(
             "scope",
@@ -279,7 +280,7 @@ def collect_checks(*, scope_path: Path, ungated: bool = False) -> list[CheckItem
             (
                 str(scope_path)
                 if scope_path.is_file()
-                else f"missing {scope_path} -> copy examples/scope.example.yaml and edit targets"
+                else f"missing {scope_path} -> copy redstrike/data/scope.example.yaml and edit targets"
             ),
             required_for_core=ungated,
         ),
@@ -448,13 +449,13 @@ def run_check(
         "items": [asdict(i) for i in items],
         "toolchain_manifest": [asdict(m) for m in manifest_statuses],
         "next": [
-            "Copy examples/scope.example.yaml to scope.yaml and set your targets/domains.",
+            "Copy redstrike/data/scope.example.yaml to scope.yaml and set your targets/domains.",
             "API (read-only): redstrike-api --scope scope.yaml --profile standalone",
             "API (lab ungated): redstrike-api --ungated --scope scope.yaml",
             (
                 "Campaign dry-run: redstrike-campaign run --phase 1-3 --beachhead windows "
-                "--operator linux --engage demo --graph examples/campaign-graph.m1.yaml "
-                "--seed examples/seed.example.json --automation-root examples/automation"
+                "--operator linux --engage demo --graph redstrike/data/campaign-graph.m1.yaml "
+                "--seed redstrike/data/seed.example.json --automation-root examples/automation"
             ),
             "Standalone --execute retains HITL even with --ungated --scope; CADRE_ROOT opts into integration. REDSTRIKE_REQUIRE_HITL=1 forces HITL there too.",
         ],

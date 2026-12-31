@@ -1,13 +1,58 @@
+# VCS
 .git
+
+# Python / env
 .venv
+venv
 __pycache__
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
 .pytest_cache
 .ruff_cache
+.mypy_cache
+.pytype
+.pyre
+.pdm-python
+.coverage
+coverage.xml
+htmlcov
+*.log
 *.egg-info
-dist
-build
+
+# Build output (root only — keep redstrike/ui/dist, which is shipped package data)
+/dist
+/build
+
+# Secrets — never bake into an image
 .env
+.env.*
+!.env.example
+.envrc
+*.pem
+id_rsa
+id_rsa.pub
+id_ed25519
+id_ed25519.pub
+credentials.json
+lab-seed-creds.json
+secrets.*
+.pypirc
+*.pypirc
 scope.yaml
+
+# Editors / IDEs
+.vscode
+.idea
+*.swp
+*.swo
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Internal / maintainer-only (keep local; do not ship)
+docs/internal
+Doc/Internal
+AGENTS.md
+CHANGELOG.md
+ROADMAP.md

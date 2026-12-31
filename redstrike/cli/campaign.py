@@ -33,7 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--seed",
             default=None,
-            help="JSON seed credentials (default: REDSTRIKE_SEED or examples/seed.example.json)",
+            help="JSON seed credentials (default: REDSTRIKE_SEED or redstrike/data/seed.example.json)",
         )
         p.add_argument("--allow-stage", action="store_true")
         p.add_argument("--json", action="store_true")
@@ -56,7 +56,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument(
             "--scope",
             default=os.environ.get("REDSTRIKE_SCOPE") or None,
-            help="Scope YAML (required with --ungated). Default: REDSTRIKE_SCOPE.",
+            help="Scope YAML (required with --ungated / teardown --execute). Default: REDSTRIKE_SCOPE.",
+        )
+        p.add_argument(
+            "--ledger-root",
+            default=None,
+            help="Override engagement/ledger root directory (default: REDSTRIKE_HOME or ~/.redstrike/engagements)",
         )
         p.add_argument(
             "--operator",
@@ -64,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
             default=None,
             help=(
                 "Where the orchestrator runs: linux (SSH to the Windows target) "
-                "or windows (native on that host). Default: win32→windows, else linux "
+                "or windows (native on that host). Default: win32->windows, else linux "
                 "(override with REDSTRIKE_OPERATOR)."
             ),
         )
@@ -179,7 +184,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     stream = sub.add_parser(
         "stream",
-        help=f"Run standalone E/F streams (known={sorted(STREAM_SPECS)}) — no windows-target routing",
+        help=f"Run standalone E/F streams (known={sorted(STREAM_SPECS)}) - no windows-target routing",
     )
     add_common(stream)
     # Streams always egress from the linux operator; default beachhead=linux (override add_common).
@@ -214,6 +219,7 @@ def _session_from_args(args: argparse.Namespace) -> CampaignSession:
         c2_backend=getattr(args, "c2_backend", "sliver"),
         c2_session_id=getattr(args, "c2_session", None),
         c2_endpoint=getattr(args, "c2_endpoint", None),
+        ledger_root=Path(args.ledger_root) if getattr(args, "ledger_root", None) else None,
         scope_path=getattr(args, "scope", None),
         resume=bool(getattr(args, "resume", False)),
         stop_on_failure=bool(getattr(args, "stop_on_failure", False)),
@@ -222,7 +228,9 @@ def _session_from_args(args: argparse.Namespace) -> CampaignSession:
 
 def _run_teardown(args: argparse.Namespace) -> int:
     """List or execute cleanup actions registered by verified nodes."""
+    from redstrike.core.policy import apply_ungated_overrides, load_scope_policy
     from redstrike.core.runner import CommandRunner, redact_argv
+    from redstrike.core.secrets import scrub_output
     from redstrike.runtime.hitl import EngagementStore
     from redstrike.runtime.teardown import load_queue, save_queue
 
@@ -255,6 +263,41 @@ def _run_teardown(args: argparse.Namespace) -> int:
             as_json=args.json,
         )
         return 0
+
+    scope_path = getattr(args, "scope", None)
+    if not scope_path:
+        print(
+            "teardown --execute requires --scope (or REDSTRIKE_SCOPE) with allowed targets",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        ungated = bool(getattr(args, "ungated", False))
+        profile = "lab-ungated" if ungated else (getattr(args, "profile", None) or "gated")
+        policy = load_scope_policy(str(scope_path), profile=profile)
+        if ungated or policy.ungated:
+            apply_ungated_overrides(policy)
+        if policy.require_scope:
+            policy.require_scope_ready()
+        if not (policy.allowed_targets or policy.allowed_domains or policy.require_scope):
+            raise PermissionError(
+                "scope policy must define allowed_targets or allowed_domains for teardown execution"
+            )
+        for action in queue.pending:
+            if not action.target or action.target.strip() in ("", "-"):
+                raise PermissionError(
+                    f"teardown action '{action.name}' has no target; refusing unscoped execution"
+                )
+            targets = [part.strip() for part in action.target.split(",") if part.strip() and part.strip() != "-"]
+            if not targets:
+                raise PermissionError(
+                    f"teardown action '{action.name}' has no target; refusing unscoped execution"
+                )
+            for target in targets:
+                policy.assert_target_in_scope(target)
+    except (OSError, PermissionError, ValueError) as exc:
+        print(f"teardown scope check failed: {exc}", file=sys.stderr)
+        return 2
 
     runner = CommandRunner()
     summary: list[dict[str, object]] = []
@@ -301,8 +344,8 @@ def _run_teardown(args: argparse.Namespace) -> int:
                 "description": action.description,
                 "command": redact_argv(list(action.command)),
                 "return_code": result.return_code,
-                "stdout": result.stdout[-2000:],
-                "stderr": result.stderr[-2000:],
+                "stdout": scrub_output(result.stdout)[-2000:],
+                "stderr": scrub_output(result.stderr)[-2000:],
                 "success": action.success,
             }
         )
@@ -425,7 +468,11 @@ def main(argv: list[str] | None = None) -> int:
     if ungated_error is not None:
         return ungated_error
 
-    session = _session_from_args(args)
+    try:
+        session = _session_from_args(args)
+    except (OSError, PermissionError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
 
     if args.command == "start":
         _print(session.start(), as_json=args.json)
@@ -479,11 +526,13 @@ def main(argv: list[str] | None = None) -> int:
             branches=spec["branch"],
             prefer_script=False,
             profile=getattr(args, "profile", None),
+            ledger_root=Path(args.ledger_root) if getattr(args, "ledger_root", None) else None,
+            scope_path=getattr(args, "scope", None),
         )
         data = session.run_phase(
             spec["phase"],
             dry_run=not args.execute,
-            stop_on_hitl=hitl_required(getattr(args, "profile", None)),
+            stop_on_hitl=hitl_required(getattr(args, "profile", None), policy=session.policy),
             profile=args.profile,
             include_preflight=not args.no_preflight,
         )

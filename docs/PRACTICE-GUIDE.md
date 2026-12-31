@@ -42,15 +42,15 @@ RedStrike will never attack an unauthorized network. Copy and customize the exam
 
 **Linux / macOS:**
 ```bash
-cp examples/scope.example.yaml scope.yaml
+cp redstrike/data/scope.example.yaml scope.yaml
 ```
 
 **Windows (PowerShell):**
 ```powershell
-Copy-Item examples\scope.example.yaml scope.yaml
+Copy-Item redstrike\data\scope.example.yaml scope.yaml
 ```
 
-Open `scope.yaml` and configure your targets (see `examples/scope.example.yaml` for the full key set):
+Open `scope.yaml` and configure your targets (see `redstrike/data/scope.example.yaml` for the full key set):
 ```yaml
 allowed_targets:
   - "192.0.2.7"
@@ -75,14 +75,14 @@ Before touching any live domain controller, test campaign orchestration using Re
 
 ```bash
 redstrike-campaign run --phase 1-3 --beachhead windows --operator linux --engage demo \
-  --graph examples/campaign-graph.m1.yaml \
-  --seed examples/seed.example.json \
+  --graph redstrike/data/campaign-graph.m1.yaml \
+  --seed redstrike/data/seed.example.json \
   --automation-root examples/automation
 ```
 
 ### What Happens Behind the Scenes:
-1. **DAG Graph Loader**: Ingests `examples/campaign-graph.m1.yaml` and selects nodes by `--phase`/`--branch` in file order (`DEMO-RECON`, `DEMO-CREDS`, `DEMO-EXEC`, `DEMO-LATERAL`).
-2. **Credential Ledger (SSoT)**: Ingests `examples/seed.example.json` into memory, tracking discovered credentials and DA privileges.
+1. **DAG Graph Loader**: Ingests `redstrike/data/campaign-graph.m1.yaml` and selects nodes by `--phase`/`--branch` in file order (`DEMO-RECON`, `DEMO-CREDS`, `DEMO-EXEC`, `DEMO-LATERAL`).
+2. **Credential Ledger (SSoT)**: Ingests `redstrike/data/seed.example.json` into memory, tracking discovered credentials and DA privileges.
 3. **Dry-Run Execution**: Simulates step completion, generates mock telemetry, and outputs a clean execution trace.
 
 ---

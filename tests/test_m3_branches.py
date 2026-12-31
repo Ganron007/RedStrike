@@ -8,9 +8,9 @@ from redstrike.runtime.graph import parse_branches
 from redstrike.runtime.preflight import preflight
 from redstrike.runtime.session import CampaignSession, default_seed_path
 
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
-DEFAULT_GRAPH = EXAMPLES / "campaign-graph.m1.yaml"
-SEED = EXAMPLES / "seed.example.json"
+DATA_DIR = Path(__file__).resolve().parents[1] / "redstrike" / "data"
+DEFAULT_GRAPH = DATA_DIR / "campaign-graph.m1.yaml"
+SEED = DATA_DIR / "seed.example.json"
 
 
 @pytest.fixture

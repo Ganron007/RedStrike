@@ -290,7 +290,7 @@ def resolve_graph_path(
         pass
 
     raise FileNotFoundError(
-        "No campaign graph found (pass --graph, set REDSTRIKE_GRAPH, or check examples/)"
+        "No campaign graph found (pass --graph, set REDSTRIKE_GRAPH, or check redstrike/data/)"
     )
 
 

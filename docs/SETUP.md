@@ -130,13 +130,13 @@ RedStrike will not guess your lab. Copy the example and edit it:
 **Linux / macOS:**
 
 ```bash
-cp examples/scope.example.yaml scope.yaml
+cp redstrike/data/scope.example.yaml scope.yaml
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-Copy-Item examples\scope.example.yaml scope.yaml
+Copy-Item redstrike\data\scope.example.yaml scope.yaml
 ```
 
 Open `scope.yaml` and set:
@@ -174,13 +174,13 @@ The Scope line should show `ok`.
 
 ## Step 6 — Campaign dry-run (no extra tools)
 
-This uses only files in `examples/`. It does **not** talk to a real DC if you leave it as dry-run
+This uses only bundled files (templates in `redstrike/data/`, practice scripts in `examples/automation/`). It does **not** talk to a real DC if you leave it as dry-run
 (the default). It proves the orchestrator, ledger, and graph loader.
 
 ```bash
 redstrike-campaign run --phase 1-3 --beachhead windows --operator linux --engage demo \
-  --graph examples/campaign-graph.m1.yaml \
-  --seed examples/seed.example.json \
+  --graph redstrike/data/campaign-graph.m1.yaml \
+  --seed redstrike/data/seed.example.json \
   --automation-root examples/automation
 ```
 
@@ -449,7 +449,7 @@ docker build -t redstrike .
 docker run --rm -it redstrike check
 
 # Run API service
-docker run --rm -it -p 8890:8890 redstrike api --host 0.0.0.0 --port 8890
+docker run --rm -it -e REDSTRIKE_API_KEY=<strong-random-key> -p 8890:8890 redstrike api --host 0.0.0.0 --port 8890
 ```
 
 ---
@@ -470,7 +470,7 @@ docker run --rm -it -p 8890:8890 redstrike api --host 0.0.0.0 --port 8890
 ## Practice on a lab you own
 
 RedStrike targets operator-owned lab environments: create your own scope policy, seed
-credentials, and run the graphs in `examples/` against hosts you are authorized to test.
+credentials, and run the graphs in `redstrike/data/` against hosts you are authorized to test.
 The C2Stack lab (Sliver/Meridian/Havoc/Adaptix/Mythic behind a redirector) is the reference
 practice range — see the C2Stack practice guide for its walkthroughs.
 

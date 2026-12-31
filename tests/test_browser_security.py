@@ -10,10 +10,15 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+import pytest
 import uvicorn
-from playwright.sync_api import Browser, Page, sync_playwright
 
 from redstrike.api.server import create_app
+
+playwright_sync_api = pytest.importorskip("playwright.sync_api")
+Browser = playwright_sync_api.Browser
+Page = playwright_sync_api.Page
+sync_playwright = playwright_sync_api.sync_playwright
 
 
 @contextmanager

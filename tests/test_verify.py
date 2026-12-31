@@ -11,7 +11,7 @@ from redstrike.runtime.graph import load_campaign_graph
 from redstrike.runtime.orchestrator import CampaignOrchestrator
 from redstrike.runtime.verify import default_success_marker, verify_step_output
 
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+DATA_DIR = Path(__file__).resolve().parents[1] / "redstrike" / "data"
 FIXTURE_GRAPH = Path(__file__).resolve().parent / "fixtures" / "graph-verify.yaml"
 
 # Simulated run logs for verification engine testing
@@ -210,7 +210,7 @@ def test_cli_execute_exits_1_on_unverified(tmp_path: Path, monkeypatch) -> None:
             "--execute",
             "--no-preflight",
             "--graph",
-            str(EXAMPLES / "campaign-graph.m1.yaml"),
+            str(DATA_DIR / "campaign-graph.m1.yaml"),
             "--automation-root",
             str(tmp_path),
         ]

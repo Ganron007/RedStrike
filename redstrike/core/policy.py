@@ -59,7 +59,7 @@ _LAB_UNGATED_PROFILE: dict[str, object] = {
     "cooldown_seconds_per_domain": 0.0,
 }
 
-# User overlay: copy examples/scope.example.yaml → scope.yaml and pass --scope.
+# User overlay: copy redstrike/data/scope.example.yaml → scope.yaml and pass --scope.
 POLICY_PROFILES: dict[str, dict[str, object]] = {
     "gated": dict(_GATED_PROFILE),
     "autonomous": dict(_AUTONOMOUS_PROFILE),

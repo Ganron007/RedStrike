@@ -8,12 +8,15 @@ from collections.abc import Callable
 from pathlib import Path
 from tempfile import gettempdir
 
+import re
+
 from redstrike.ad.netexec import NetExecCommandBuilder
 from redstrike.ad.parsers import parse_for_action
 from redstrike.core.errors import GuardrailViolationError
 from redstrike.core.models import ADRequest, EvidenceRecord, Finding, OperationResponse, RiskLevel
 from redstrike.core.policy import ScopePolicy
 from redstrike.core.runner import CommandRunner
+from redstrike.core.secrets import scrub_output
 from redstrike.runtime.evidence_store import EvidenceStore
 
 logger = logging.getLogger(__name__)
@@ -90,8 +93,13 @@ class ActiveDirectoryAssessmentService:
     def shares(self, request: ADRequest) -> OperationResponse:
         return self._run("shares", "T1135", request, self.builder.shares)
 
+    @staticmethod
+    def _safe_target_name(target: str) -> str:
+        return re.sub(r"[^A-Za-z0-9_-]", "_", target)
+
     def asrep_roastable(self, request: ADRequest) -> OperationResponse:
-        output_file = str(Path(gettempdir()) / f"redstrike_asrep_{request.target.replace('.', '_')}.txt")
+        safe_target = self._safe_target_name(request.target)
+        output_file = str(Path(gettempdir()) / f"redstrike_asrep_{safe_target}.txt")
         return self._run(
             "asrep_roastable",
             "T1558.004",
@@ -100,7 +108,8 @@ class ActiveDirectoryAssessmentService:
         )
 
     def kerberoastable(self, request: ADRequest) -> OperationResponse:
-        output_file = str(Path(gettempdir()) / f"redstrike_kerberoast_{request.target.replace('.', '_')}.txt")
+        safe_target = self._safe_target_name(request.target)
+        output_file = str(Path(gettempdir()) / f"redstrike_kerberoast_{safe_target}.txt")
         return self._run(
             "kerberoastable",
             "T1558.003",
@@ -132,14 +141,16 @@ class ActiveDirectoryAssessmentService:
             )
             result = self.runner.run(argv)
             entities = parse_for_action(action, result.stdout)
+            scrubbed_stdout = scrub_output(result.stdout)
+            scrubbed_stderr = scrub_output(result.stderr)
             evidence = EvidenceRecord(
                 technique=technique,
                 target=request.target,
                 tool="netexec",
                 command=result.command,
-                raw_output=result.stdout,
+                raw_output=scrubbed_stdout,
                 parsed={
-                    "stderr": result.stderr,
+                    "stderr": scrubbed_stderr,
                     "return_code": result.return_code,
                     "entities": [entity.model_dump() for entity in entities],
                 },

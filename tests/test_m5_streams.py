@@ -9,9 +9,9 @@ from redstrike.runtime.graph import parse_branches
 from redstrike.runtime.session import CampaignSession
 from redstrike.runtime.streams import resolve_stream, stream_help
 
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
-DEFAULT_GRAPH = EXAMPLES / "campaign-graph.m1.yaml"
-SEED = EXAMPLES / "seed.example.json"
+DATA_DIR = Path(__file__).resolve().parents[1] / "redstrike" / "data"
+DEFAULT_GRAPH = DATA_DIR / "campaign-graph.m1.yaml"
+SEED = DATA_DIR / "seed.example.json"
 
 
 @pytest.fixture
@@ -45,8 +45,8 @@ def test_parse_branches_includes_e_f() -> None:
 
 
 def test_stream_e_f_dry_run_standalone(automation_root: Path, tmp_path: Path) -> None:
-    demo = EXAMPLES / "campaign-graph.m1.yaml"
-    seed = EXAMPLES / "seed.example.json"
+    demo = DATA_DIR / "campaign-graph.m1.yaml"
+    seed = DATA_DIR / "seed.example.json"
     e_session = CampaignSession(
         "stream-e-demo",
         beachhead="linux",

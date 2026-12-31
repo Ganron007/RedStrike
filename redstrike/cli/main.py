@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import sys
 
+from redstrike import __version__
+
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="redstrike", description="RedStrike — AD/ADCS engine")
+    parser = argparse.ArgumentParser(prog="redstrike", description="RedStrike - AD/ADCS engine")
+    parser.add_argument("--version", action="version", version=f"redstrike {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     check = sub.add_parser("check", help="Verify install, scope file, and operator tools")
@@ -18,16 +21,48 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--json", action="store_true")
     check.add_argument("--graph", default=None, help="Report tool readiness for a campaign graph's intents")
 
-    sub.add_parser("campaign", help="Campaign orchestrator (same as redstrike-campaign)")
-    sub.add_parser("graph", help="DAG Graph orchestrator (run custom or generic graphs)")
-    sub.add_parser("c2", help="C2Stack Flight Control client (fleet, builds, staging, tasking)")
-    sub.add_parser("report", help="Engagement report (markdown/JSON from state + journal + ledger)")
-    sub.add_parser("stage", help="Provision Windows beachhead tooling (pinned downloads / local files)")
-    sub.add_parser("install", help="Provision Linux tooling from manifest recipes (local/container/ssh)")
-    sub.add_parser("replay", help="Re-play a recorded graph against the verification engine (10.1 eval harness)")
-    sub.add_parser("api", help="HTTP API (same as redstrike-api)")
-    sub.add_parser("console", help="Read-only campaign dashboard")
-    sub.add_parser("ui", help="Open the cockpit (starts the API if needed)")
+    sub.add_parser(
+        "campaign",
+        help="Campaign orchestrator (same as redstrike-campaign)",
+        add_help=False,
+    )
+    sub.add_parser(
+        "graph",
+        help="DAG Graph orchestrator (run custom or generic graphs)",
+        add_help=False,
+    )
+    sub.add_parser(
+        "c2",
+        help="C2Stack Flight Control client (fleet, builds, staging, tasking)",
+        add_help=False,
+    )
+    sub.add_parser(
+        "report",
+        help="Engagement report (markdown/JSON from state + journal + ledger)",
+        add_help=False,
+    )
+    sub.add_parser(
+        "stage",
+        help="Provision Windows beachhead tooling (pinned downloads / local files)",
+        add_help=False,
+    )
+    sub.add_parser(
+        "install",
+        help="Provision Linux tooling from manifest recipes (local/container/ssh)",
+        add_help=False,
+    )
+    sub.add_parser(
+        "replay",
+        help="Re-play a recorded graph against the verification engine (10.1 eval harness)",
+        add_help=False,
+    )
+    sub.add_parser("api", help="HTTP API (same as redstrike-api)", add_help=False)
+    sub.add_parser("console", help="Read-only campaign dashboard", add_help=False)
+    sub.add_parser(
+        "ui",
+        help="Open the cockpit (starts the API if needed)",
+        add_help=False,
+    )
 
     args, rest = parser.parse_known_args(argv)
     if args.command == "check":

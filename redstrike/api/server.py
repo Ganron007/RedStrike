@@ -269,6 +269,7 @@ def create_app(
     ungated: bool = False,
     rate_limit_db: str | None = None,
 ) -> FastAPI:
+    effective_api_key = api_key or os.environ.get("REDSTRIKE_API_KEY") or None
     resolved = resolve_profile_name(profile) or DEFAULT_API_PROFILE
     if ungated:
         resolved = "lab-ungated"
@@ -300,6 +301,14 @@ def create_app(
     )
     app.state.policy = policy
     app.state.ungated = bool(policy.ungated)
+
+    @app.exception_handler(RateLimitExceededError)
+    async def rate_limit_handler(_request: Request, exc: RateLimitExceededError) -> JSONResponse:
+        return JSONResponse(status_code=429, content={"detail": str(exc)})
+
+    @app.exception_handler(GuardrailViolationError)
+    async def guardrail_handler(_request: Request, exc: GuardrailViolationError) -> JSONResponse:
+        return JSONResponse(status_code=429, content={"detail": str(exc)})
 
     @app.middleware("http")
     async def limit_request_body(request: Request, call_next):
@@ -384,18 +393,22 @@ def create_app(
         }
 
     def _require_auth(http_request: Request, x_api_key: str | None) -> None:
-        """Remote callers must present the API key; direct-loopback callers are trusted.
+        """Remote callers must authenticate and are rate-limited on every protected route.
 
-        Applied to EVERY route (campaign, builders, C2, AD) — a remote caller
-        reaching a key-less route could otherwise execute C2 shells or approve
-        HITL gates without credentials.
+        Direct-loopback callers (without proxy headers) are trusted and exempt
+        from the remote rate limit. Applied to EVERY protected route (AD, jobs,
+        campaign, builders, C2) so a remote caller cannot bypass auth or
+        throttle limits by selecting an unprotected route.
         """
-        if (
-            api_key
-            and _caller_is_remote(http_request)
-            and (not x_api_key or not hmac.compare_digest(x_api_key, api_key))
+        if not _caller_is_remote(http_request):
+            return
+        if effective_api_key and (
+            not x_api_key or not hmac.compare_digest(x_api_key, effective_api_key)
         ):
             raise HTTPException(status_code=401, detail="Invalid or missing API key")
+        client_host = http_request.client.host if http_request.client else None
+        caller = x_api_key or client_host or "anonymous"
+        limiter.check(f"{caller}|{http_request.url.path}")
 
     def bind(path: str, handler: Callable[[ADRequest], OperationResponse]) -> None:
         @app.post(path)
@@ -407,17 +420,11 @@ def create_app(
             _require_auth(http_request, x_api_key)
 
             try:
-                if _caller_is_remote(http_request):
-                    client_host = http_request.client.host if http_request.client else None
-                    caller = x_api_key or client_host or "anonymous"
-                    limiter.check(f"{caller}|{path}")
                 return handler(request)
             except PermissionError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
-            except GuardrailViolationError as exc:
-                raise HTTPException(status_code=429, detail=str(exc)) from exc
-            except RateLimitExceededError as exc:
-                raise HTTPException(status_code=429, detail=str(exc)) from exc
+            except (GuardrailViolationError, RateLimitExceededError):
+                raise
             except FileNotFoundError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
             except ValueError as exc:
@@ -443,26 +450,22 @@ def create_app(
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     ) -> Job:
         _require_auth(http_request, x_api_key)
+        action = payload.action
+        if action not in ALLOWED_JOB_ACTIONS or not hasattr(service, action):
+            raise HTTPException(status_code=422, detail=f"Unknown or disallowed action '{action}'")
 
-        try:
-            if _caller_is_remote(http_request):
-                client_host = http_request.client.host if http_request.client else None
-                caller = x_api_key or client_host or "anonymous"
-                limiter.check(f"{caller}|/jobs")
+        def worker(request: ADRequest) -> OperationResponse:
+            return getattr(service, action)(request)
 
-            action = payload.action
-            if action not in ALLOWED_JOB_ACTIONS or not hasattr(service, action):
-                raise HTTPException(status_code=422, detail=f"Unknown or disallowed action '{action}'")
-
-            def worker(request: ADRequest) -> OperationResponse:
-                return getattr(service, action)(request)
-
-            return job_store.create(action, payload.request, worker)
-        except RateLimitExceededError as exc:
-            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        return job_store.create(action, payload.request, worker)
 
     @app.get("/jobs/{job_id}", response_model=Job)
-    def get_job(job_id: str) -> Job:
+    def get_job(
+        job_id: str,
+        http_request: Request,
+        x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    ) -> Job:
+        _require_auth(http_request, x_api_key)
         job = job_store.get(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Job not found")
@@ -984,8 +987,10 @@ def main(argv: list[str] | None = None) -> None:
         help="Lab scope profile: all actions, VALIDATE allowed. Standalone HITL remains active; requires --scope with targets and domains.",
     )
     parser.add_argument("--api-key", default=None, help="Optional API key for non-local callers")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", default=8890, type=int)
+    parser.add_argument("--host", default=os.environ.get("REDSTRIKE_HOST", "127.0.0.1"))
+    parser.add_argument(
+        "--port", default=int(os.environ.get("REDSTRIKE_PORT", "8890")), type=int
+    )
     parser.add_argument(
         "--rate-limit-db",
         default=None,
@@ -993,7 +998,8 @@ def main(argv: list[str] | None = None) -> None:
         "(default: <redstrike home>/.redstrike/rate-limit.db; env REDSTRIKE_RATE_LIMIT_DB)",
     )
     args = parser.parse_args(argv)
-    if args.host not in ("127.0.0.1", "localhost", "::1") and not args.api_key and not os.environ.get("REDSTRIKE_API_KEY"):
+    effective_key = args.api_key or os.environ.get("REDSTRIKE_API_KEY") or None
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not effective_key:
         parser.error("Non-loopback bind (--host) requires --api-key or REDSTRIKE_API_KEY environment variable")
     if args.ungated and not args.scope:
         parser.error("--ungated requires --scope with non-empty allowed_targets and allowed_domains")
@@ -1008,7 +1014,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         app = create_app(
             args.scope,
-            args.api_key,
+            effective_key,
             args.profile,
             ungated=bool(args.ungated),
             rate_limit_db=rate_limit_db,

@@ -119,7 +119,7 @@ def test_check_graph_exit_code_missing(tmp_path: Path, monkeypatch, capsys) -> N
         encoding="utf-8",
     )
     rc = run_check(
-        scope="examples/scope.example.yaml", execute_ready=False,
+        scope="redstrike/data/scope.example.yaml", execute_ready=False,
         graph=str(graph), as_json=True,
     )
     assert rc == 2
@@ -435,7 +435,7 @@ def test_api_campaign_teardown_endpoint(tmp_path: Path, monkeypatch) -> None:
 def test_resolve_graph_path_fallback() -> None:
     from redstrike.runtime.graph import resolve_graph_path
 
-    # Resolves directly via examples/ fallback
+    # Resolves directly via redstrike/data/ fallback
     p = resolve_graph_path(explicit="generic-ad-recon.yaml")
     assert p.is_file()
 

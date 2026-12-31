@@ -19,7 +19,7 @@ These must stay off git (already gitignored where applicable):
 | `.env`, `.pypirc`, `dist/` | Secrets and build artifacts |
 | Custom engagement graphs with real target names | Customer infrastructure data |
 
-The tracked seed `examples/seed.example.json` uses the placeholder password `CHANGE_ME` on
+The tracked seed `redstrike/data/seed.example.json` uses the placeholder password `CHANGE_ME` on
 purpose. Replace it only in a **local** copy.
 
 ## API Keys & Network Trust

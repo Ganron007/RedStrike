@@ -80,6 +80,9 @@ class EngagementState:
     #: Process-local approvals (autonomous/ungated profiles). NEVER persisted:
     #: a later run in a gated profile must not inherit phantom approvals.
     _auto_approved: set[str] = field(default_factory=set, repr=False, compare=False)
+    #: Process-local tombstones for nodes invalidated by --rerun or fingerprint
+    #: drift. NEVER persisted; EngagementStore.save() removes them from disk.
+    _invalidated_nodes: set[str] = field(default_factory=set, repr=False, compare=False)
 
     def is_approved(self, gate: str | HitlGate | None) -> bool:
         if gate is None:
@@ -282,6 +285,7 @@ class EngagementStore:
         self.dir.mkdir(parents=True, exist_ok=True)
         with EngagementFileLock(self.dir):
             existing = self._load_unlocked()
+            invalidated = set(state._invalidated_nodes)
             if existing is not None:
                 merged_gates = list(dict.fromkeys(existing.approved_gates + state.approved_gates))
                 state.approved_gates = merged_gates
@@ -295,6 +299,17 @@ class EngagementStore:
                         merged_approvals.append(a)
                 state.approvals = merged_approvals
 
+                if invalidated:
+                    existing.completed_nodes = {
+                        node_id: entry
+                        for node_id, entry in existing.completed_nodes.items()
+                        if node_id not in invalidated
+                    }
+                    existing.attempted_nodes = {
+                        node_id: entry
+                        for node_id, entry in existing.attempted_nodes.items()
+                        if node_id not in invalidated
+                    }
                 merged_completed = dict(existing.completed_nodes)
                 merged_completed.update(state.completed_nodes)
                 state.completed_nodes = merged_completed
@@ -315,6 +330,7 @@ class EngagementStore:
                 state.revision = max(state.revision, existing.revision) + 1
             else:
                 state.revision = max(state.revision, 0) + 1
+            state._invalidated_nodes.clear()
 
             # Legacy state may contain approved gates without a corresponding
             # event. Give those existing approvals a clearly labeled migration

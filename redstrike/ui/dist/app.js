@@ -19,7 +19,7 @@ const state = {
   apiBase: sessionStorage.getItem("rs.apiBase") || "",
   apiKey: sessionStorage.getItem("rs.apiKey") || "",
   engagement: sessionStorage.getItem("rs.engage") || "demo",
-  graphPath: sessionStorage.getItem("rs.graph") || "examples/generic-ad-recon.yaml",
+  graphPath: sessionStorage.getItem("rs.graph") || "redstrike/data/generic-ad-recon.yaml",
   graph: null,
   live: {}, // node_id -> status ('pending'|'executing'|'verified'|'failed'|'gated'|'stub')
   nodeStartTs: {},

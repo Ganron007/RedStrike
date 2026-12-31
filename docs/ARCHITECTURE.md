@@ -24,7 +24,7 @@ RedStrike is a modular, policy-gated Active Directory, ADCS, and Hybrid Identity
   - Automated Breach and Attack Simulation (BAS).
   - Continuous compliance validation and Active Directory hardening audits.
   - Repeatable, scripted red team scenarios.
-- **Starter Templates (`examples/`):**
+- **Starter Templates (`redstrike/data/`):**
   - `generic-ad-recon.yaml`: LDAP user/group enumeration, AS-REP roasting, Kerberoasting, and ADCS discovery.
   - `generic-adcs-audit.yaml`: ESC1–ESC15 template auditing, vulnerable certificate request, and PKINIT NT hash recovery.
   - `generic-privilege-escalation.yaml`: Multi-hop attack chain from initial discovery to Shadow Credentials, ESC4 template ACL takeover, and DRS DCSync.

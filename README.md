@@ -24,14 +24,14 @@ RedStrike is an agentic assessment framework for **Active Directory, ADCS, and H
 
 Both run on the same safety rails: typed command builders (`shell=False`, no shell injection), a `scope.yaml` policy that fails closed on out-of-scope targets, a tamper-evident credential ledger, and human-in-the-loop gates on high-risk steps. Post-exploitation can run directly (Kali tools + Windows over SSH) or in-memory through C2 implants — Sliver, Meridian, Mythic, Havoc, and Adaptix — via [C2Stack](https://github.com/Ganron007/C2Stack).
 
-Bring your own target environments, attack graphs, and seeds. RedStrike ships standalone with generic starter templates in `examples/`.
+Bring your own target environments, attack graphs, and seeds. RedStrike ships standalone with generic starter templates in `redstrike/data/`.
 
 | | |
 |---|---|
 | Package | `redstrike` |
 | Commands | `redstrike` (`graph` / `campaign` / `report` / `c2` / `stage` / `install` / `replay` / `api` / `console` / `ui` / `check`) · `redstrike-api` · `redstrike-mcp` |
 | C2 Integration | Native **[C2Stack](https://github.com/Ganron007/C2Stack)** (Sliver, Meridian, Mythic, Havoc & Adaptix — fleet view, server-side builds, staging, tasking) |
-| Generic Graph Templates | [`generic-ad-recon.yaml`](examples/generic-ad-recon.yaml) · [`generic-adcs-audit.yaml`](examples/generic-adcs-audit.yaml) · [`generic-privilege-escalation.yaml`](examples/generic-privilege-escalation.yaml) · [`generic-rbcd-coercion.yaml`](examples/generic-rbcd-coercion.yaml) · [`generic-entra-recon.yaml`](examples/generic-entra-recon.yaml) |
+| Generic Graph Templates | [`generic-ad-recon.yaml`](redstrike/data/generic-ad-recon.yaml) · [`generic-adcs-audit.yaml`](redstrike/data/generic-adcs-audit.yaml) · [`generic-privilege-escalation.yaml`](redstrike/data/generic-privilege-escalation.yaml) · [`generic-rbcd-coercion.yaml`](redstrike/data/generic-rbcd-coercion.yaml) · [`generic-entra-recon.yaml`](redstrike/data/generic-entra-recon.yaml) |
 | Architecture & Modes | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 | Practice & Operator Guide | [`docs/PRACTICE-GUIDE.md`](docs/PRACTICE-GUIDE.md) |
 | Setup & Toolchain | [`docs/SETUP.md`](docs/SETUP.md) |
@@ -123,7 +123,7 @@ pip install -e ".[dev,mcp]"
 Copy the template and define your authorized targets:
 
 ```bash
-cp examples/scope.example.yaml scope.yaml
+cp redstrike/data/scope.example.yaml scope.yaml
 # Edit scope.yaml to include your lab domain and domain controller IPs
 ```
 
@@ -143,10 +143,10 @@ Execute one of the bundled generic Active Directory graphs:
 
 ```bash
 # 1. Run Active Directory Reconnaissance Graph (dry run; --engage/--beachhead required)
-redstrike graph run --engage default --beachhead windows --graph examples/generic-ad-recon.yaml --phase 1.0
+redstrike graph run --engage default --beachhead windows --graph redstrike/data/generic-ad-recon.yaml --phase 1.0
 
 # 2. Run ADCS Audit & Template Escalation Graph
-redstrike graph run --engage default --beachhead windows --graph examples/generic-adcs-audit.yaml --phase 2-3
+redstrike graph run --engage default --beachhead windows --graph redstrike/data/generic-adcs-audit.yaml --phase 2-3
 
 # 3. Approve a paused HITL gate (in Gated mode)
 redstrike graph approve --engage default --gate ticket
@@ -219,9 +219,9 @@ The graph runs on the same engine — typed commands, scope checks, HITL gates, 
 ```bash
 # 1. Allow your tenant in scope.yaml (cloud nodes fail closed without it):
 #      allowed_tenants: [contoso.onmicrosoft.com]
-# 2. Seed an operator credential the graph can use (see examples/seed.example.json)
+# 2. Seed an operator credential the graph can use (see redstrike/data/seed.example.json)
 redstrike graph run --engage tenant-a --beachhead linux --phase 1-4 \
-  --graph examples/generic-entra-recon.yaml --seed entra-seed.json
+  --graph redstrike/data/generic-entra-recon.yaml --seed entra-seed.json
 ```
 
 - **23 `entra.*` intents** in four families:

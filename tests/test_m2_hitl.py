@@ -14,9 +14,9 @@ from redstrike.runtime.graph import load_campaign_graph, parse_phase_filter
 from redstrike.runtime.hitl import HitlGate
 from redstrike.runtime.session import CampaignSession
 
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
-DEFAULT_GRAPH = EXAMPLES / "campaign-graph.m1.yaml"
-SEED = EXAMPLES / "seed.example.json"
+DATA_DIR = Path(__file__).resolve().parents[1] / "redstrike" / "data"
+DEFAULT_GRAPH = DATA_DIR / "campaign-graph.m1.yaml"
+SEED = DATA_DIR / "seed.example.json"
 
 
 @pytest.fixture
@@ -211,7 +211,7 @@ def test_require_hitl_blocks_ungated_intent_before_dispatch(
     monkeypatch.setenv("REDSTRIKE_REQUIRE_HITL", "1")
     recording_runner = _RecordingRunner()
     monkeypatch.setattr(api_server, "CommandRunner", lambda: recording_runner)
-    app = create_app(scope_path=str(EXAMPLES / "scope.example.yaml"), ungated=True)
+    app = create_app(scope_path=str(DATA_DIR / "scope.example.yaml"), ungated=True)
     response = TestClient(app).post(
         "/builders/execute",
         json={
@@ -242,8 +242,8 @@ def test_api_campaign_routes(automation_root: Path, tmp_path: Path, monkeypatch:
             "beachhead": "windows",
             "operator": "linux",
             "automation_root": str(automation_root),
-            "graph": str(EXAMPLES / "campaign-graph.m1.yaml"),
-            "seed": str(EXAMPLES / "seed.example.json"),
+            "graph": str(DATA_DIR / "campaign-graph.m1.yaml"),
+            "seed": str(DATA_DIR / "seed.example.json"),
         },
     )
     assert start.status_code == 200
@@ -259,8 +259,8 @@ def test_api_campaign_routes(automation_root: Path, tmp_path: Path, monkeypatch:
             "phase": "1-3",
             "dry_run": True,
             "automation_root": str(automation_root),
-            "graph": str(EXAMPLES / "campaign-graph.m1.yaml"),
-            "seed": str(EXAMPLES / "seed.example.json"),
+            "graph": str(DATA_DIR / "campaign-graph.m1.yaml"),
+            "seed": str(DATA_DIR / "seed.example.json"),
         },
     )
     assert run.status_code == 200
@@ -323,8 +323,8 @@ def test_ungated_flag_does_not_bypass_standalone_hitl(
     automation_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("REDSTRIKE_UNGATED", "1")
-    demo = EXAMPLES / "campaign-graph.m1.yaml"
-    seed = EXAMPLES / "seed.example.json"
+    demo = DATA_DIR / "campaign-graph.m1.yaml"
+    seed = DATA_DIR / "seed.example.json"
     session = CampaignSession(
         "hitl-ungated",
         beachhead="windows",

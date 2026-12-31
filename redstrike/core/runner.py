@@ -306,6 +306,34 @@ class CommandRunner:
                 command=" ".join(spec.args),
                 timeout_seconds=timeout,
             )
+        elif spec.c2_task_type == C2TaskType.TASK:
+            import json
+
+            body = dict(spec.body or {})
+            task_method = getattr(client, "task", None)
+            if callable(task_method):
+                return task_method(
+                    session_id=spec.session_id or "",
+                    body=body,
+                    timeout_seconds=timeout,
+                )
+            params = body.get("params") if isinstance(body.get("params"), dict) else {}
+            command_value = params.get("command") if isinstance(params, dict) else None
+            if isinstance(command_value, str) and command_value.strip():
+                serialized = command_value.strip()
+            else:
+                module = str(body.get("module") or "shell")
+                action = str(body.get("action") or "exec")
+                serialized = (
+                    f"{module}/{action} " + json.dumps(params, sort_keys=True)
+                    if params
+                    else f"{module}/{action}"
+                )
+            return client.shell(
+                session_id=spec.session_id or "",
+                command=serialized,
+                timeout_seconds=timeout,
+            )
         elif spec.c2_task_type == C2TaskType.PSEXEC:
             target = spec.args[0] if len(spec.args) > 0 else ""
             service = spec.args[1] if len(spec.args) > 1 else "RedStrikeSvc"
@@ -435,6 +463,11 @@ _INLINE_SECRET_PREFIXES = (
 def redact_argv(argv: list[str]) -> list[str]:
     redacted = list(argv)
     for index, value in enumerate(redacted):
+        if "=" in value:
+            flag, _, _ = value.partition("=")
+            if flag in _SECRET_FLAGS or _SECRET_FLAG_RE.match(flag):
+                redacted[index] = f"{flag}=***REDACTED***"
+                continue
         if value in _SECRET_FLAGS or _SECRET_FLAG_RE.match(value):
             if index + 1 < len(redacted):
                 redacted[index + 1] = "***REDACTED***"
@@ -445,9 +478,13 @@ def redact_argv(argv: list[str]) -> list[str]:
                 redacted[index + 1] = "***REDACTED***"
             continue
         # Rubeus-style /password:SECRET /rc4:HASH /aes256:KEY
-        for prefix in _INLINE_SECRET_PREFIXES:
-            if value.lower().startswith(prefix):
-                redacted[index] = prefix + "***REDACTED***"
+        inline_prefix = next(
+            (prefix for prefix in _INLINE_SECRET_PREFIXES if value.lower().startswith(prefix)),
+            None,
+        )
+        if inline_prefix is not None:
+            redacted[index] = inline_prefix + "***REDACTED***"
+            continue
         # impacket user:pass@host (non-empty host must look host-like, e.g. dns name or IP)
         user_part, sep, host = value.rpartition("@")
         if sep and ":" in user_part and (not host or "." in host or ":" in host):

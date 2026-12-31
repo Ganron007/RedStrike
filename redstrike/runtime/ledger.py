@@ -289,9 +289,10 @@ class CredentialLedger:
         self.save()
         return added
 
-    def put(self, cred: Credential) -> None:
+    def put(self, cred: Credential, *, persist: bool = True) -> None:
         self._creds[cred.name] = cred
-        self.save()
+        if persist:
+            self.save()
 
     def setdefault(self, cred: Credential) -> Credential:
         """Flow-preserving insert: never downgrade an entry that already has

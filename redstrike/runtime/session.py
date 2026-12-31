@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from redstrike.core.policy import ScopePolicy
+from redstrike.core.policy import ScopePolicy, load_scope_policy
 from redstrike.runtime.beachhead import Beachhead, OperatorMode, detect_default_operator
 from redstrike.runtime.hitl import KNOWN_GATES, EngagementStore, hitl_required
 from redstrike.runtime.orchestrator import CampaignOrchestrator, StepResult
@@ -91,7 +91,7 @@ class CampaignSession:
         self.c2_session_id = c2_session_id
         self.c2_endpoint = c2_endpoint
         self.scope_path = scope_path
-        self.scope_policy = scope_policy
+        self.scope_policy = scope_policy or (load_scope_policy(scope_path) if scope_path else None)
         self.resume = resume
         self.stop_on_failure = stop_on_failure
         self.record_replay = record_replay
@@ -148,6 +148,11 @@ class CampaignSession:
             record_replay=self.record_replay,
             allow_drift=self.allow_drift,
         )
+
+    @property
+    def policy(self) -> ScopePolicy | None:
+        """Resolved scope policy for this session (alias for scope_policy)."""
+        return self.scope_policy
 
     def start(self) -> dict[str, Any]:
         self.state.status = "running"

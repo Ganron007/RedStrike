@@ -48,6 +48,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _credential_material(cred: dict) -> str:
+    material_parts: list[str] = []
+    if cred.get("has_password"):
+        material_parts.append("password")
+    if cred.get("has_nt_hash"):
+        material_parts.append("hash")
+    if cred.get("has_token"):
+        material_parts.append("token")
+    return " + ".join(material_parts) or "-"
+
+
 def _render(bundle: dict, steps_shown: int) -> None:
     state = bundle["state"]
     summary = bundle["summary"]
@@ -106,15 +117,12 @@ def _render(bundle: dict, steps_shown: int) -> None:
     creds_table.add_column("Source")
     creds_table.add_column("Material")
     for cred in creds:
-        material = "password" if cred.get("has_password") else ""
-        if cred.get("has_nt_hash"):
-            material = f"{material} + hash".strip()
         creds_table.add_row(
             str(cred.get("name") or ""),
             str(cred.get("username") or ""),
             str(cred.get("domain") or ""),
             str(cred.get("source") or ""),
-            material or "—",
+            _credential_material(cred),
         )
     if not creds:
         creds_table.add_row("(none)", "", "", "", "")

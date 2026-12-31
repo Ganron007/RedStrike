@@ -19,9 +19,9 @@ from redstrike.core.runner import redact_argv
 from redstrike.runtime.intents import IntentRegistry
 from redstrike.runtime.session import CampaignSession
 
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
-DEFAULT_GRAPH = EXAMPLES / "campaign-graph.m1.yaml"
-SEED = EXAMPLES / "seed.example.json"
+DATA_DIR = Path(__file__).resolve().parents[1] / "redstrike" / "data"
+DEFAULT_GRAPH = DATA_DIR / "campaign-graph.m1.yaml"
+SEED = DATA_DIR / "seed.example.json"
 
 
 def test_certipy_find_builder() -> None:
@@ -116,9 +116,9 @@ def test_orchestrator_prefers_intent_standalone(tmp_path: Path) -> None:
         "m4-demo",
         beachhead="windows",
         automation_root=root,
-        graph_path=EXAMPLES / "campaign-graph.m1.yaml",
+        graph_path=DATA_DIR / "campaign-graph.m1.yaml",
         ledger_root=tmp_path / "ledgers",
-        seed_path=EXAMPLES / "seed.example.json",
+        seed_path=DATA_DIR / "seed.example.json",
         branches="spine",
     )
     summary = session.run_phase("1-3", dry_run=True, include_preflight=False)
@@ -134,7 +134,7 @@ def test_orchestrator_prefers_intent_generic_recon_graph(tmp_path: Path) -> None
         "m4-int",
         beachhead="windows",
         automation_root=tmp_path / "linux",
-        graph_path=EXAMPLES / "generic-ad-recon.yaml",
+        graph_path=DATA_DIR / "generic-ad-recon.yaml",
         ledger_root=tmp_path / "ledgers",
         seed_path=SEED,
         branches="spine",

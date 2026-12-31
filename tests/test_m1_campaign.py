@@ -11,9 +11,9 @@ from redstrike.runtime.graph import load_campaign_graph, resolve_graph_path
 from redstrike.runtime.ledger import CredentialLedger, MissingCredentialError
 from redstrike.runtime.orchestrator import CampaignOrchestrator
 
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
-GRAPH = EXAMPLES / "campaign-graph.m1.yaml"
-SEED = EXAMPLES / "seed.example.json"
+DATA_DIR = Path(__file__).resolve().parents[1] / "redstrike" / "data"
+GRAPH = DATA_DIR / "campaign-graph.m1.yaml"
+SEED = DATA_DIR / "seed.example.json"
 DEMO_SCRIPTS = (
     "campaign-a/demo-recon.sh",
     "campaign-a/demo-creds.sh",

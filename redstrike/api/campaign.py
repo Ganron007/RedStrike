@@ -695,9 +695,27 @@ def campaign_recommend(req: Any) -> dict[str, Any]:
     for node in graph.nodes:
         if node.stub or node.id in completed:
             continue
-        blocked_by = None
+        blocked_reasons: list[str] = []
+        for dep in node.depends_on:
+            if dep not in completed:
+                blocked_reasons.append(f"depends on '{dep}' (not yet verified)")
+        when = node.when or {}
+        for ref in when.get("verified", []):
+            if ref not in completed:
+                blocked_reasons.append(f"when.verified not met: '{ref}' is not verified")
+        for ref in when.get("unverified", []):
+            if ref in completed:
+                blocked_reasons.append(f"when.unverified falsified: '{ref}' verified")
+        for cred_name in when.get("cred", []):
+            if not ledger.has(cred_name):
+                blocked_reasons.append(
+                    f"when.cred not met: credential '{cred_name}' missing from ledger"
+                )
         if node.requires_cred and not ledger.has(node.requires_cred):
-            blocked_by = f"requires credential '{node.requires_cred}' (not yet in ledger)"
+            blocked_reasons.append(
+                f"requires credential '{node.requires_cred}' (not yet in ledger)"
+            )
+        blocked_by = "; ".join(blocked_reasons) if blocked_reasons else None
         recommendations.append(
             {
                 "node_id": node.id,
