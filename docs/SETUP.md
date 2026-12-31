@@ -297,6 +297,24 @@ Engagement/ledger storage defaults to `REDSTRIKE_HOME` (or `~/.redstrike/engagem
 `redstrike campaign`, `report`, `replay`, and `console` accept `--ledger-root <dir>` to override it
 for a single invocation.
 
+### Reports, diffs, and detection exports
+
+`redstrike report` renders masked engagement deliverables from state, journal, ledger, teardown,
+findings, and evidence:
+
+```bash
+redstrike report --engage demo --format md                    # default Markdown
+redstrike report --engage demo --format json --out report.json
+redstrike report --engage demo --format html --out report.html  # self-contained escaped HTML
+redstrike report --engage demo --diff prev-engage --format md   # normalized secret-free diff
+redstrike report --engage demo --format detections --out detections.json  # Sigma/KQL/SPL baselines
+```
+
+`--diff` accepts a previous engagement ID (same `--ledger-root`) or an exported report JSON path;
+it is rejected with `--include-secrets` and `--format detections`. Detection exports use the
+bounded curated `OpsecProfile` catalog (`redstrike/core/opsec.py`) and report unmapped
+techniques/intents explicitly; rules are baseline templates, not live-tuned detections.
+
 Optional SSH to a Windows beachhead (no defaults in this repo):
 
 ```bash
