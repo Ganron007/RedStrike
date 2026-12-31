@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import SecretStr
 
 
@@ -33,45 +35,45 @@ class NetExecCommandBuilder:
             argv.extend(["--kdcHost", kdc_host])
         return argv
 
-    def users(self, **kwargs: object) -> list[str]:
+    def users(self, **kwargs: Any) -> list[str]:
         return self.base(protocol="ldap", **kwargs) + ["--users"]
 
-    def groups(self, **kwargs: object) -> list[str]:
+    def groups(self, **kwargs: Any) -> list[str]:
         return self.base(protocol="ldap", **kwargs) + ["--groups"]
 
-    def computers(self, **kwargs: object) -> list[str]:
+    def computers(self, **kwargs: Any) -> list[str]:
         return self.base(protocol="ldap", **kwargs) + ["--computers"]
 
-    def password_policy(self, **kwargs: object) -> list[str]:
+    def password_policy(self, **kwargs: Any) -> list[str]:
         return self.base(protocol="smb", **kwargs) + ["--pass-pol"]
 
-    def shares(self, **kwargs: object) -> list[str]:
+    def shares(self, **kwargs: Any) -> list[str]:
         return self.base(protocol="smb", **kwargs) + ["--shares"]
 
-    def asrep_roastable(self, output_file: str, **kwargs: object) -> list[str]:
+    def asrep_roastable(self, output_file: str, **kwargs: Any) -> list[str]:
         return self.base(protocol="ldap", **kwargs) + ["--asreproast", output_file]
 
-    def kerberoastable(self, output_file: str, **kwargs: object) -> list[str]:
+    def kerberoastable(self, output_file: str, **kwargs: Any) -> list[str]:
         return self.base(protocol="ldap", **kwargs) + ["--kerberoasting", output_file]
 
-    def delegation(self, **kwargs: object) -> list[str]:
+    def delegation(self, **kwargs: Any) -> list[str]:
         return self.base(protocol="ldap", **kwargs) + ["--find-delegation"]
 
-    def admin_count(self, **kwargs: object) -> list[str]:
+    def admin_count(self, **kwargs: Any) -> list[str]:
         return self.base(protocol="ldap", **kwargs) + ["--admin-count"]
 
-    def adcs_enum(self, **kwargs: object) -> list[str]:
+    def adcs_enum(self, **kwargs: Any) -> list[str]:
         return self.base(protocol="ldap", **kwargs) + ["--adcs"]
 
-    def laps(self, **kwargs: object) -> list[str]:
+    def laps(self, **kwargs: Any) -> list[str]:
         """Extract LAPS passwords (nxc exposes --laps on the smb and winrm protocols only)."""
         return self.base(protocol="smb", **kwargs) + ["--laps"]
 
-    def gpp_password(self, **kwargs: object) -> list[str]:
+    def gpp_password(self, **kwargs: Any) -> list[str]:
         """Extract GPP cpassword XML records from SYSVOL (gpp_password module via -M)."""
         return self.base(protocol="smb", **kwargs) + ["-M", "gpp_password"]
 
-    def rid_brute(self, max_rid: int = 4000, **kwargs: object) -> list[str]:
+    def rid_brute(self, max_rid: int = 4000, **kwargs: Any) -> list[str]:
         """Brute force Active Directory RIDs to enumerate hidden user accounts."""
         return self.base(protocol="smb", **kwargs) + ["--rid-brute", str(max_rid)]
 
@@ -81,7 +83,7 @@ class NetExecCommandBuilder:
         *,
         use_powershell: bool = True,
         exec_method: str = "wmiexec",
-        **kwargs: object,
+        **kwargs: Any,
     ) -> list[str]:
         """Execute command over SMB with specified execution method (wmiexec, smbexec, atexec, mmcexec)."""
         flag = "-X" if use_powershell else "-x"
@@ -96,7 +98,7 @@ class NetExecCommandBuilder:
         *,
         use_powershell: bool = True,
         exec_method: str | None = None,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> list[str]:
         """Execute command over WinRM."""
         flag = "-X" if use_powershell else "-x"
@@ -110,7 +112,7 @@ class NetExecCommandBuilder:
         command: str,
         *,
         use_powershell: bool = True,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> list[str]:
         """Execute command over WMI."""
         flag = "-X" if use_powershell else "-x"

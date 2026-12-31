@@ -32,8 +32,10 @@ def _kill_process_tree(proc: subprocess.Popen) -> None:
         )
     else:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
+            os_any: Any = os
+            signal_any: Any = signal
+            os_any.killpg(os_any.getpgid(proc.pid), signal_any.SIGKILL)
+        except (AttributeError, ProcessLookupError, PermissionError, OSError):
             pass
     try:
         proc.kill()
@@ -247,7 +249,8 @@ class CommandRunner:
             "stderr": subprocess.PIPE,
         }
         if os.name == "nt":
-            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            subprocess_any: Any = subprocess
+            popen_kwargs["creationflags"] = subprocess_any.CREATE_NEW_PROCESS_GROUP
         else:
             popen_kwargs["start_new_session"] = True
         proc = subprocess.Popen(argv, **popen_kwargs)

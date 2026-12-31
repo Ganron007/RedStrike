@@ -301,9 +301,9 @@ class EngagementStore:
                 seen_approvals = set()
                 merged_approvals = []
                 for a in existing.approvals + state.approvals:
-                    key = (a.get("gate"), a.get("note"), a.get("ts"))
-                    if key not in seen_approvals:
-                        seen_approvals.add(key)
+                    approval_key = (a.get("gate"), a.get("note"), a.get("ts"))
+                    if approval_key not in seen_approvals:
+                        seen_approvals.add(approval_key)
                         merged_approvals.append(a)
                 state.approvals = merged_approvals
 
@@ -329,9 +329,9 @@ class EngagementStore:
                 seen_reveals = set()
                 merged_reveals = []
                 for r in existing.reveals + state.reveals:
-                    key = (r.get("name"), r.get("ts"))
-                    if key not in seen_reveals:
-                        seen_reveals.add(key)
+                    reveal_key = (r.get("name"), r.get("ts"))
+                    if reveal_key not in seen_reveals:
+                        seen_reveals.add(reveal_key)
                         merged_reveals.append(r)
                 state.reveals = merged_reveals
 
@@ -354,8 +354,10 @@ class EngagementStore:
                         }
                     )
             if state.approvals or self.approvals_path.exists():
-                key = load_key(self.dir, create=True)
-                state.approval_journal_head = self._append_approval_events(state.approvals, key)
+                journal_key = load_key(self.dir, create=True)
+                state.approval_journal_head = self._append_approval_events(
+                    state.approvals, journal_key
+                )
 
             atomic_write(self.path, json.dumps(state.to_dict(), indent=2) + "\n")
 

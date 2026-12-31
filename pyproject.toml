@@ -38,7 +38,15 @@ mcp = ["fastmcp>=0.2,<1.0", "requests>=2.31,<3.0"]
 # AES-256-GCM encryption at rest for the credential ledger
 # (set REDSTRIKE_LEDGER_ENCRYPT=1; HMAC sealing works without this extra).
 crypto = ["cryptography>=42"]
-dev = ["pytest>=8.2,<9.0", "ruff>=0.16.3,<0.17", "httpx>=0.27,<1.0", "playwright==1.60.0"]
+dev = [
+  "pytest>=8.2,<9.0",
+  "ruff>=0.16.3,<0.17",
+  "httpx>=0.27,<1.0",
+  "playwright==1.60.0",
+  "mypy>=1.10,<2.0",
+  "types-PyYAML",
+  "types-requests",
+]
 
 [project.scripts]
 redstrike = "redstrike.cli.main:main"
@@ -55,3 +63,8 @@ redstrike = ["ui/dist/**/*", "ui/dist/vendor/**/*", "data/**/*"]
 [tool.ruff]
 line-length = 100
 target-version = "py310"
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = true

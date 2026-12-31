@@ -11,7 +11,9 @@ import os
 import threading
 import uuid
 from pathlib import Path
-from typing import IO, Self
+from typing import IO, Any, TypedDict, cast
+
+from typing_extensions import Self
 
 _TRANSACTION_FILE = ".transaction.json"
 _TRANSACTION_FILES = frozenset(
@@ -21,12 +23,49 @@ _LOGGER = logging.getLogger(__name__)
 _HELD_LOCKS = threading.local()
 
 
-def _lock_registry() -> dict[str, dict[str, object]]:
+class _HeldLock(TypedDict):
+    handle: IO[bytes]
+    depth: int
+
+
+def _lock_registry() -> dict[str, _HeldLock]:
     registry = getattr(_HELD_LOCKS, "registry", None)
     if registry is None:
         registry = {}
         _HELD_LOCKS.registry = registry
-    return registry
+    return cast(dict[str, _HeldLock], registry)
+
+
+def _lock_handle(handle: IO[bytes]) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt_mod: Any = msvcrt
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        msvcrt_mod.locking(handle.fileno(), msvcrt_mod.LK_LOCK, 1)
+    else:
+        import fcntl
+
+        fcntl_mod: Any = fcntl
+        fcntl_mod.flock(handle.fileno(), fcntl_mod.LOCK_EX)
+
+
+def _unlock_handle(handle: IO[bytes]) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt_mod: Any = msvcrt
+        handle.seek(0)
+        msvcrt_mod.locking(handle.fileno(), msvcrt_mod.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl_mod: Any = fcntl
+        fcntl_mod.flock(handle.fileno(), fcntl_mod.LOCK_UN)
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -140,8 +179,8 @@ class EngagementFileLock:
         registry = _lock_registry()
         held = registry.get(key)
         if held is not None:
-            held["depth"] = int(held["depth"]) + 1
-            self.handle = held["handle"]  # type: ignore[assignment]
+            held["depth"] = held["depth"] + 1
+            self.handle = held["handle"]
             self._key = key
             return self
 
@@ -151,19 +190,7 @@ class EngagementFileLock:
             os.chmod(lock_path, 0o600)
         handle = os.fdopen(fd, "r+b")
         try:
-            if os.name == "nt":
-                import msvcrt
-
-                handle.seek(0, os.SEEK_END)
-                if handle.tell() == 0:
-                    handle.write(b"\0")
-                    handle.flush()
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            _lock_handle(handle)
             _recover_transaction(self.directory)
         except BaseException:
             handle.close()
@@ -182,7 +209,7 @@ class EngagementFileLock:
             self.handle = None
             self._key = None
             return
-        depth = int(held["depth"]) - 1
+        depth = held["depth"] - 1
         if depth:
             held["depth"] = depth
             self.handle = None
@@ -191,17 +218,9 @@ class EngagementFileLock:
         registry.pop(self._key, None)
         handle = held["handle"]
         try:
-            if os.name == "nt":
-                import msvcrt
-
-                handle.seek(0)  # type: ignore[union-attr]
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[union-attr]
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)  # type: ignore[union-attr]
+            _unlock_handle(handle)
         finally:
-            handle.close()  # type: ignore[union-attr]
+            handle.close()
             self.handle = None
             self._key = None
 
@@ -247,7 +266,7 @@ class EngagementTransaction:
 
 
 def _commit_transaction(directory: Path, files: dict[str, bytes]) -> None:
-    entries = []
+    entries: list[dict[str, Any]] = []
     for name, payload in sorted(files.items()):
         if name not in _TRANSACTION_FILES:
             raise ValueError(f"unsupported engagement transaction file: {name}")

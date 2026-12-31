@@ -438,7 +438,7 @@ def _parse_node(item: dict[str, Any], index: int) -> CampaignNode:
     timeout_seconds: int | None = None
     if timeout_raw not in (None, "null", ""):
         try:
-            timeout_seconds = int(timeout_raw)
+            timeout_seconds = int(str(timeout_raw))
         except (TypeError, ValueError) as exc:
             raise ValueError(f"nodes[{index}].timeout_seconds must be an integer") from exc
         if timeout_seconds <= 0:

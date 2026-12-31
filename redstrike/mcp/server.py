@@ -4,7 +4,7 @@ import argparse
 import ipaddress
 import os
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -65,6 +65,27 @@ def _post(
     return response.json()
 
 
+def _get(
+    api_url: str,
+    path: str,
+    *,
+    timeout: int = 60,
+    api_key: str | None = None,
+) -> dict[str, Any]:
+    _validate_api_url(api_url)
+    headers: dict[str, str] = {}
+    key = api_key or os.environ.get("REDSTRIKE_API_KEY")
+    if key:
+        headers["X-API-Key"] = key
+    response = requests.get(
+        f"{api_url.rstrip('/')}{path}",
+        headers=headers,
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
 def build_payload(
     target: str,
     domain: str = "",
@@ -100,12 +121,15 @@ def create_mcp(api_url: str, api_key: str | None = None):
     if api_key:
         os.environ["REDSTRIKE_API_KEY"] = api_key
 
+    FastMCPFactory: Any
     try:
-        from mcp.server.fastmcp import FastMCP
+        from mcp.server.fastmcp import FastMCP as _mcp_fastmcp
+        FastMCPFactory = _mcp_fastmcp
     except ImportError:
-        from fastmcp import FastMCP
+        from fastmcp import FastMCP as _fastmcp_fastmcp
+        FastMCPFactory = _fastmcp_fastmcp
 
-    mcp = FastMCP("redstrike")
+    mcp = FastMCPFactory("redstrike")
 
     @mcp.tool()
     def enumerate_domain_users(
@@ -524,30 +548,38 @@ def create_mcp(api_url: str, api_key: str | None = None):
         profile: str = "",
         nodes: str = "",
         prefer_script: bool = False,
+        c2_enabled: bool = False,
+        c2_backend: str = "",
+        c2_session_id: str = "",
+        c2_endpoint: str = "",
     ) -> dict[str, Any]:
         """Run phases/branches. Omit dry_run on an ungated API to execute. CADRE fills Linux graph/seed paths."""
         paths = cadre_remote_paths()
-        return _post(
-            api_url,
-            "/campaign/run_phase",
-            {
-                "engagement_id": engagement_id,
-                "beachhead": beachhead,
-                "operator": operator or ("linux" if paths else None),
-                "phase": phase,
-                "dry_run": dry_run,
-                "stop_on_hitl": stop_on_hitl,
-                "allow_stage": allow_stage,
-                "graph": graph or paths.get("graph"),
-                "automation_root": automation_root or paths.get("automation_root"),
-                "seed": seed or paths.get("seed"),
-                "branches": branches,
-                "profile": profile or ("autonomous" if paths else None),
-                "nodes": nodes or None,
-                "prefer_script": prefer_script or bool(paths),
-            },
-            timeout=7200,
-        )
+        payload: dict[str, Any] = {
+            "engagement_id": engagement_id,
+            "beachhead": beachhead,
+            "operator": operator or ("linux" if paths else None),
+            "phase": phase,
+            "dry_run": dry_run,
+            "stop_on_hitl": stop_on_hitl,
+            "allow_stage": allow_stage,
+            "graph": graph or paths.get("graph"),
+            "automation_root": automation_root or paths.get("automation_root"),
+            "seed": seed or paths.get("seed"),
+            "branches": branches,
+            "profile": profile or ("autonomous" if paths else None),
+            "nodes": nodes or None,
+            "prefer_script": prefer_script or bool(paths),
+        }
+        if c2_enabled:
+            payload["c2_enabled"] = True
+        if c2_backend:
+            payload["c2_backend"] = c2_backend
+        if c2_session_id:
+            payload["c2_session"] = c2_session_id
+        if c2_endpoint:
+            payload["c2_endpoint"] = c2_endpoint
+        return _post(api_url, "/campaign/run_phase", payload, timeout=7200)
 
     @mcp.tool()
     def campaign_status(
@@ -591,6 +623,55 @@ def create_mcp(api_url: str, api_key: str | None = None):
                 "profile": profile or ("autonomous" if paths else None),
             },
             timeout=7200,
+        )
+
+    @mcp.tool()
+    def campaign_teardown(
+        engagement_id: str,
+        execute: bool = False,
+        scope: str = "",
+    ) -> dict[str, Any]:
+        """Inspect or execute the engagement's registered reversible teardown actions."""
+        return _post(
+            api_url,
+            "/campaign/teardown",
+            {
+                "engagement_id": engagement_id,
+                "execute": execute,
+                "scope": scope or None,
+            },
+        )
+
+    @mcp.tool()
+    def campaign_graph(
+        engagement_id: str = "",
+        graph: str = "",
+    ) -> dict[str, Any]:
+        """Return the campaign graph node/edge dump with live engagement node state."""
+        return _post(
+            api_url,
+            "/campaign/graph",
+            {
+                "engagement_id": engagement_id or None,
+                "graph": graph or None,
+            },
+        )
+
+    @mcp.tool()
+    def campaign_graphs() -> dict[str, Any]:
+        """List bundled campaign graph templates with metadata for cockpit selection."""
+        return _get(api_url, "/campaign/graphs")
+
+    @mcp.tool()
+    def campaign_credential_reveal(
+        engagement_id: str,
+        name: str,
+    ) -> dict[str, Any]:
+        """Reveal ONE credential's raw material; every reveal is audited in state."""
+        return _post(
+            api_url,
+            "/campaign/credential/reveal",
+            {"engagement_id": engagement_id, "name": name},
         )
 
     @mcp.tool()
@@ -638,17 +719,21 @@ def create_mcp(api_url: str, api_key: str | None = None):
         engagement_id: str,
         objective: str = "Domain Admins",
         limit: int = 3,
+        graph: str = "",
     ) -> dict[str, Any]:
         """Rank the engagement's next best actions from its real state.
 
         Every entry is derived from the campaign graph, the credential ledger,
         and `state.completed_nodes` (nodes already verified are excluded;
         missing-credential nodes are flagged non-actionable)."""
-        return _post(
-            api_url,
-            "/campaign/recommend",
-            {"engagement_id": engagement_id, "objective": objective, "limit": limit},
-        )
+        payload: dict[str, Any] = {
+            "engagement_id": engagement_id,
+            "objective": objective,
+            "limit": limit,
+        }
+        if graph:
+            payload["graph"] = graph
+        return _post(api_url, "/campaign/recommend", payload)
 
     @mcp.tool()
     def c2_list_sessions(
@@ -761,6 +846,8 @@ def create_mcp(api_url: str, api_key: str | None = None):
         wait: int = 25,
         callback_id: int | None = None,
         endpoint: str = "",
+        task_command: str = "",
+        params: Any = None,
     ) -> dict[str, Any]:
         """Task ANY framework session through the C2Stack portal (framework-native syntax).
 
@@ -775,7 +862,65 @@ def create_mcp(api_url: str, api_key: str | None = None):
         }
         if callback_id is not None:
             payload["callback_id"] = callback_id
+        if task_command:
+            payload["task_command"] = task_command
+        if params is not None:
+            payload["params"] = params
         return _post(api_url, "/c2/stack/task", payload, timeout=wait + 90)
+
+    @mcp.tool()
+    def c2_stack_capabilities(endpoint: str = "") -> dict[str, Any]:
+        """Live C2Stack capability probe per framework."""
+        return _post(
+            api_url,
+            "/c2/stack/capabilities",
+            {"endpoint": endpoint or None},
+            timeout=120,
+        )
+
+    @mcp.tool()
+    def c2_stack_catalogues(backend: str = "", endpoint: str = "") -> dict[str, Any]:
+        """Per-framework C2Stack tasking vocabulary (optional backend filter)."""
+        return _post(
+            api_url,
+            "/c2/stack/catalogues",
+            {"backend": backend or None, "endpoint": endpoint or None},
+        )
+
+    @mcp.tool()
+    def job_create(
+        action: str,
+        target: str,
+        domain: str = "",
+        username: str = "",
+        password: str = "",
+        nt_hash: str = "",
+        mode: str = "observe",
+        engagement_id: str = "",
+    ) -> dict[str, Any]:
+        """Create an asynchronous AD assessment job."""
+        return _post(
+            api_url,
+            "/jobs",
+            {
+                "action": action,
+                "request": {
+                    "target": target,
+                    "domain": domain or None,
+                    "username": username or None,
+                    "password": password or None,
+                    "nt_hash": nt_hash or None,
+                    "mode": mode,
+                    "engagement_id": engagement_id or None,
+                },
+            },
+        )
+
+    @mcp.tool()
+    def job_status(job_id: str) -> dict[str, Any]:
+        """Fetch the status/result of an asynchronous AD assessment job."""
+        quoted_job_id = quote(str(job_id), safe="")
+        return _get(api_url, f"/jobs/{quoted_job_id}")
 
     @mcp.tool()
     def c2_build_payload(

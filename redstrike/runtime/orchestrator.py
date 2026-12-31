@@ -346,6 +346,7 @@ class CampaignOrchestrator:
             self.branches = parse_branches(branches)
         self.intents = intents or DEFAULT_REGISTRY
         self.prefer_script = prefer_script
+        self.node_ids: tuple[str, ...] | None
         if isinstance(node_ids, tuple):
             self.node_ids = node_ids
         else:
@@ -1316,6 +1317,7 @@ class CampaignOrchestrator:
             if self.replay_mode:
                 recording, drift = self._replay_load(node, command)
                 if recording is None:
+                    drift_message = drift or f"replay: no usable recording for node '{node.id}'"
                     if self.allow_drift:
                         self._push(results,
                             _step(
@@ -1323,7 +1325,7 @@ class CampaignOrchestrator:
                                 node,
                                 dry_run=dry_run,
                                 skipped=True,
-                                skip_reason=drift,
+                                skip_reason=drift_message,
                             )
                         )
                         outcomes[node.id] = "skipped"
@@ -1334,8 +1336,8 @@ class CampaignOrchestrator:
                             node,
                             dry_run=False,
                             return_code=1,
-                            stderr=drift,
-                            error=drift,
+                            stderr=drift_message,
+                            error=drift_message,
                             started_at=_utc_now(),
                         )
                     )
@@ -1411,7 +1413,7 @@ class CampaignOrchestrator:
                     "teardown_registered",
                     engagement_id=self.engagement_id,
                     node_id=node.id,
-                    description=str(node.teardown.get("description", "")),
+                    description=str((node.teardown or {}).get("description", "")),
                 )
             if self.record_replay and not self.replay_mode:
                 self._replay_record(node, command, completed)

@@ -369,8 +369,8 @@ def probe_tool_version(
                 return f"{remote_dir}/{bare}"
             return bare
 
-        found_path: str | None = None
-        detected_version: str | None = None
+        ssh_found_path: str | None = None
+        ssh_detected_version: str | None = None
         probe_name = spec.aliases[0] if spec.aliases else spec.name
         if spec.python_module and not spec.version_cmd:
             # Python-distribution tools: probe metadata with the venv python
@@ -425,11 +425,11 @@ def probe_tool_version(
                 # rc≠0 but the tool clearly answered with a version (nxc rc=1).
                 accepted = True
             if accepted:
-                found_path = f"{ssh_base[-1]}:{_remote_tool(probe_name)}"
-                detected_version = matched
+                ssh_found_path = f"{ssh_base[-1]}:{_remote_tool(probe_name)}"
+                ssh_detected_version = matched
                 break
 
-        if not found_path:
+        if not ssh_found_path:
             return ToolVersionStatus(
                 name=spec.name,
                 category=spec.category,
@@ -442,11 +442,11 @@ def probe_tool_version(
                 status="missing",
                 detail=f"not found on ssh target '{ssh_base[-1]}'. {spec.hint}",
             )
-        return _status_from(found_path, detected_version, spec)
+        return _status_from(ssh_found_path, ssh_detected_version, spec)
 
     if exec_prefix:
-        found_path: str | None = None
-        detected_version: str | None = None
+        container_found_path: str | None = None
+        container_detected_version: str | None = None
         if spec.python_module:
             metadata_cmd = (
                 "from importlib.metadata import version; "
@@ -463,8 +463,10 @@ def probe_tool_version(
                 )
                 out = (res.stdout + " " + res.stderr).strip()
                 if res.returncode == 0 and out:
-                    detected_version = out.splitlines()[0].strip()
-                    found_path = f"{exec_prefix[-1]}:python-module:{spec.python_module}"
+                    container_detected_version = out.splitlines()[0].strip()
+                    container_found_path = (
+                        f"{exec_prefix[-1]}:python-module:{spec.python_module}"
+                    )
             except (subprocess.SubprocessError, OSError, ValueError) as ex:
                 logger.debug("container metadata probe failed for %s: %s", spec.name, ex)
         if spec.version_cmd:
@@ -479,15 +481,15 @@ def probe_tool_version(
                 )
                 out = (res.stdout + " " + res.stderr).strip()
                 if res.returncode == 0 and out:
-                    found_path = f"{exec_prefix[-1]}:{spec.version_cmd[0]}"
+                    container_found_path = f"{exec_prefix[-1]}:{spec.version_cmd[0]}"
                     if spec.version_regex:
                         m = re.search(spec.version_regex, out, re.IGNORECASE)
                         if m:
-                            detected_version = m.group("v")
-                    if not detected_version:
+                            container_detected_version = m.group("v")
+                    if not container_detected_version:
                         m = re.search(r"(\d+\.\d+(?:\.\d+)?)", out)
                         if m:
-                            detected_version = m.group(1)
+                            container_detected_version = m.group(1)
             except (subprocess.SubprocessError, OSError, ValueError) as ex:
                 logger.debug("container probe failed for %s: %s", spec.name, ex)
         else:
@@ -502,11 +504,13 @@ def probe_tool_version(
                     check=False,
                 )
                 if res.returncode == 0 and res.stdout.strip():
-                    found_path = f"{exec_prefix[-1]}:{res.stdout.strip().splitlines()[0]}"
+                    container_found_path = (
+                        f"{exec_prefix[-1]}:{res.stdout.strip().splitlines()[0]}"
+                    )
             except (subprocess.SubprocessError, OSError, ValueError) as ex:
                 logger.debug("container presence probe failed for %s: %s", spec.name, ex)
 
-        if not found_path:
+        if not container_found_path:
             return ToolVersionStatus(
                 name=spec.name,
                 category=spec.category,
@@ -519,7 +523,7 @@ def probe_tool_version(
                 status="missing",
                 detail=f"not found in container '{exec_prefix[-1]}'. {spec.hint}",
             )
-        return _status_from(found_path, detected_version, spec)
+        return _status_from(container_found_path, container_detected_version, spec)
 
     # 1. Check executable on PATH
     found_path: str | None = None

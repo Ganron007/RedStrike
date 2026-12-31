@@ -111,3 +111,60 @@ def test_standalone_and_c2stack_views_enforce_csp_and_escape_hostile_sessions() 
         assert page.evaluate("window.__redstrikeXss") == 0
         assert not dialogs
         page.close()
+
+
+def test_cockpit_loads_bundled_graph_and_renders_nodes_cleanly() -> None:
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    graph_payloads: list[dict] = []
+    with _serve_api() as base_url, _browser() as browser:
+        page: Page = browser.new_page()
+        page.on(
+            "console",
+            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+        )
+        page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+
+        def record_graph_response(response) -> None:
+            if response.url.endswith("/campaign/graph") and response.request.method == "POST":
+                try:
+                    requested = json.loads(response.request.post_data or "{}")
+                    graph_payloads.append({
+                        "status": response.status,
+                        "request_graph": requested.get("graph"),
+                        "json": response.json(),
+                    })
+                except (ValueError, TypeError):
+                    pass
+
+        page.on("response", record_graph_response)
+        response = page.goto(f"{base_url}/ui/", wait_until="domcontentloaded")
+        assert response is not None and response.status == 200
+        csp = response.headers.get("content-security-policy", "")
+        assert "script-src 'self'" in csp
+
+        page.wait_for_function(
+            """() => {
+              const el = document.querySelector('#graphNameDisplay');
+              return Boolean(el && el.textContent.includes('Generic Active Directory'));
+            }""",
+            timeout=15000,
+        )
+        page.wait_for_function(
+            "() => Number(document.querySelector('#cntTotal')?.textContent || 0) > 0",
+            timeout=15000,
+        )
+
+        assert graph_payloads, "Cockpit did not call POST /campaign/graph"
+        latest = graph_payloads[-1]
+        assert latest["status"] == 200
+        assert latest["request_graph"] == "redstrike/data/generic-ad-recon.yaml"
+        body = latest["json"]
+        assert body["graph_name"].startswith("Generic Active Directory")
+        assert body["nodes"]
+        assert any(node["id"] == "RECON-01-CERTIPY" for node in body["nodes"])
+        assert page.locator("#cntTotal").inner_text() == str(len(body["nodes"]))
+        assert page.locator("#cy canvas").count() > 0
+        assert not console_errors, console_errors
+        assert not page_errors, page_errors
+        page.close()

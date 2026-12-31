@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import argparse
 import ipaddress
-import os
 import threading
 import time
 import webbrowser
-from pathlib import Path
 from urllib.parse import urlsplit
+
+from redstrike.core.config import RuntimeConfig
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -35,12 +35,7 @@ def _parse_api_bind(api: str) -> tuple[str, int]:
 
 
 def _default_rate_limit_db() -> str:
-    configured = os.environ.get("REDSTRIKE_RATE_LIMIT_DB", "").strip()
-    if configured:
-        return configured
-    home = os.environ.get("REDSTRIKE_HOME", "").strip()
-    base = Path(home) if home else Path.home() / ".redstrike"
-    return str(base / "rate-limit.db")
+    return RuntimeConfig.from_env().effective_rate_limit_db()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -58,12 +53,16 @@ def main(argv: list[str] | None = None) -> int:
 
     base = args.api.rstrip("/")
     host, port = _parse_api_bind(base)
-    effective_api_key = args.api_key or os.environ.get("REDSTRIKE_API_KEY") or None
+    config = RuntimeConfig.from_env(
+        api_key=args.api_key if args.api_key is not None else None,
+        ungated=True if args.ungated else None,
+    )
+    effective_api_key = config.api_key
     if not _is_loopback_host(host) and not effective_api_key:
         parser.error(
             "Non-loopback API URL requires --api-key or REDSTRIKE_API_KEY environment variable"
         )
-    rate_limit_db = _default_rate_limit_db()
+    rate_limit_db = config.effective_rate_limit_db()
 
     import urllib.error
     import urllib.request
@@ -85,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
                 scope_path=args.scope,
                 api_key=effective_api_key,
                 profile=args.profile,
-                ungated=bool(args.ungated),
+                ungated=config.ungated,
                 rate_limit_db=rate_limit_db,
             )
             uvicorn.run(app, host=host, port=port, log_level="warning")

@@ -22,6 +22,8 @@ jobs:
           python -m pip install -e ".[dev,mcp]"
       - name: Lint
         run: python -m ruff check .
+      - name: Typecheck
+        run: python -m mypy redstrike
       - name: Check browser bundle syntax
         run: node --check redstrike/ui/dist/app.js
       - name: Install Chromium for browser security tests

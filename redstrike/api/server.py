@@ -64,6 +64,7 @@ from redstrike.api.campaign import (
 )
 from redstrike.api.jobs import ALLOWED_JOB_ACTIONS, Job, JobRequest, JobStore
 from redstrike.core.audit import audit_event
+from redstrike.core.config import RuntimeConfig
 from redstrike.core.errors import GuardrailViolationError, RateLimitExceededError
 from redstrike.core.models import ADRequest, OperationResponse
 from redstrike.core.policy import (
@@ -113,7 +114,7 @@ def _trusted_c2_endpoint(backend: str, requested: str | None) -> str:
         configured = configured_c2_endpoint(backend)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if requested not in (None, ""):
+    if requested:
         if backend == "meridian":
             matches = requested == configured
         else:
@@ -270,12 +271,17 @@ def create_app(
     ungated: bool = False,
     rate_limit_db: str | None = None,
 ) -> FastAPI:
-    effective_api_key = api_key or os.environ.get("REDSTRIKE_API_KEY") or None
+    config = RuntimeConfig.from_env(
+        api_key=api_key,
+        rate_limit_db=rate_limit_db,
+        ungated=True if ungated else None,
+    )
+    effective_api_key = config.api_key
     resolved = resolve_profile_name(profile) or DEFAULT_API_PROFILE
-    if ungated:
+    if config.ungated:
         resolved = "lab-ungated"
     policy = load_scope_policy(scope_path, profile=resolved)
-    if ungated or policy.ungated:
+    if config.ungated or policy.ungated:
         apply_ungated_overrides(policy)
         if not scope_path:
             raise ValueError(
@@ -284,7 +290,7 @@ def create_app(
             )
         policy.require_scope_ready()
     service = ActiveDirectoryAssessmentService(policy)
-    shared_window = rate_limit_db or os.environ.get("REDSTRIKE_RATE_LIMIT_DB") or None
+    shared_window = config.rate_limit_db
     if shared_window:
         limiter = RateLimiter(
             policy.rate_limit_requests,
@@ -302,6 +308,7 @@ def create_app(
     )
     app.state.policy = policy
     app.state.ungated = bool(policy.ungated)
+    app.state.config = config
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(
@@ -1029,6 +1036,7 @@ def create_app(
 
 def main(argv: list[str] | None = None) -> None:
     profile_choices = sorted(set(POLICY_PROFILES) | set(PROFILE_ALIASES))
+    env_config = RuntimeConfig.from_env()
     parser = argparse.ArgumentParser(description="Run the RedStrike API")
     parser.add_argument("--scope", default=None, help="Path to scope policy YAML")
     parser.add_argument(
@@ -1043,9 +1051,9 @@ def main(argv: list[str] | None = None) -> None:
         help="Lab scope profile: all actions, VALIDATE allowed. Standalone HITL remains active; requires --scope with targets and domains.",
     )
     parser.add_argument("--api-key", default=None, help="Optional API key for non-local callers")
-    parser.add_argument("--host", default=os.environ.get("REDSTRIKE_HOST", "127.0.0.1"))
+    parser.add_argument("--host", default=env_config.host)
     parser.add_argument(
-        "--port", default=int(os.environ.get("REDSTRIKE_PORT", "8890")), type=int
+        "--port", default=env_config.port, type=int
     )
     parser.add_argument(
         "--rate-limit-db",
@@ -1054,30 +1062,39 @@ def main(argv: list[str] | None = None) -> None:
         "(default: <redstrike home>/.redstrike/rate-limit.db; env REDSTRIKE_RATE_LIMIT_DB)",
     )
     args = parser.parse_args(argv)
-    effective_key = args.api_key or os.environ.get("REDSTRIKE_API_KEY") or None
-    if args.host not in ("127.0.0.1", "localhost", "::1") and not effective_key:
+    config = RuntimeConfig.from_env(
+        api_key=args.api_key if args.api_key is not None else env_config.api_key,
+        host=args.host,
+        port=args.port,
+        rate_limit_db=(
+            args.rate_limit_db if args.rate_limit_db is not None else env_config.rate_limit_db
+        ),
+        redstrike_home=env_config.redstrike_home,
+        audit_log=env_config.audit_log,
+        c2stack_portal_url=env_config.c2stack_portal_url,
+        c2stack_api_key=env_config.c2stack_api_key,
+        ungated=True if args.ungated else env_config.ungated,
+        require_hitl=env_config.require_hitl,
+    )
+    if config.host not in ("127.0.0.1", "localhost", "::1") and not config.api_key:
         parser.error("Non-loopback bind (--host) requires --api-key or REDSTRIKE_API_KEY environment variable")
-    if args.ungated and not args.scope:
+    if config.ungated and not args.scope:
         parser.error("--ungated requires --scope with non-empty allowed_targets and allowed_domains")
 
     import uvicorn
 
-    rate_limit_db = args.rate_limit_db or os.environ.get("REDSTRIKE_RATE_LIMIT_DB")
-    if not rate_limit_db:
-        home = os.environ.get("REDSTRIKE_HOME")
-        base = Path(home) if home else Path.home() / ".redstrike"
-        rate_limit_db = str(base / "rate-limit.db")
+    rate_limit_db = config.effective_rate_limit_db()
     try:
         app = create_app(
             args.scope,
-            effective_key,
+            config.api_key,
             args.profile,
-            ungated=bool(args.ungated),
+            ungated=config.ungated,
             rate_limit_db=rate_limit_db,
         )
     except (ValueError, PermissionError) as extra:
         parser.error(str(extra))
-    uvicorn.run(app, host=args.host, port=args.port)
+    uvicorn.run(app, host=config.host, port=config.port)
 
 
 if __name__ == "__main__":

@@ -186,9 +186,10 @@ def _stage_one(args: argparse.Namespace) -> int:
                 return 2
             artifact_verified = True
         elif spec.sha256 and spec.source_member:
+            archive_name = (spec.source_url or "").rsplit("/", 1)[-1] or "upstream"
             note = (
                 f"'{spec.name}' pin covers the upstream archive "
-                f"({spec.source_url.rsplit('/', 1)[-1]}); staged file hash RECORDED: {digest}"
+                f"({archive_name}); staged file hash RECORDED: {digest}"
             )
         else:
             note = (

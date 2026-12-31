@@ -173,7 +173,9 @@ class CredentialLedger:
                 if after is missing:
                     merged.pop(name, None)
                 else:
-                    merged[name] = _copy_credentials({name: after})[name]
+                    credential = self._creds.get(name)
+                    if credential is not None:
+                        merged[name] = _copy_credentials({name: credential})[name]
 
             key = self._key_bytes(create=True)
             credentials = {name: asdict(cred) for name, cred in sorted(merged.items())}

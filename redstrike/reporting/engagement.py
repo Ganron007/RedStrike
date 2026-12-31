@@ -132,7 +132,7 @@ def load_engagement_bundle(
         )
     evidence: list[dict[str, Any]] = []
     for record in evidence_store.evidence():
-        entry: dict[str, Any] = {
+        evidence_entry: dict[str, Any] = {
             "id": record.id,
             "observed_at": record.observed_at.isoformat(),
             "technique": record.technique,
@@ -143,10 +143,10 @@ def load_engagement_bundle(
             "findings": [f["id"] for f in findings if record.id in f["evidence_ids"]],
         }
         if include_secrets:
-            entry["raw_output"] = record.raw_output
+            evidence_entry["raw_output"] = record.raw_output
         else:
-            entry["raw_output"] = scrub_output(record.raw_output)
-        evidence.append(entry)
+            evidence_entry["raw_output"] = scrub_output(record.raw_output)
+        evidence.append(evidence_entry)
 
     verified = [s for s in steps if s.get("verified")]
     unverified = [s for s in steps if not s.get("verified") and not s.get("skipped") and not s.get("dry_run")]

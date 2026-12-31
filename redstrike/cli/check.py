@@ -7,6 +7,7 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 from redstrike import __version__
 from redstrike.core.env import (
@@ -81,7 +82,7 @@ def _ssh_probe_once(ssh_base: list[str]) -> bool:
     return done.returncode == 0
 
 
-def topology() -> dict[str, str | None]:
+def topology() -> dict[str, Any]:
     """Where each execution domain currently resolves (for `check --json` and the future UI)."""
     from redstrike.core.runner import linux_ssh_base, local_tools_dirs
 
@@ -89,7 +90,8 @@ def topology() -> dict[str, str | None]:
     ssh_base = linux_ssh_base()
     ws_host = windows_host() or None
     ws_dir = (windows_tools_dir().split(";")[0].strip() or None)
-    local_dir = (local_tools_dirs() or [None])[0]
+    local_dirs = local_tools_dirs()
+    local_dir = local_dirs[0] if local_dirs else None
     if container and ssh_base:
         linux_target = f"CONFLICT: container '{container}' + ssh '{ssh_base[-1]}'"
     elif container:
@@ -439,7 +441,7 @@ def run_check(
             print(f"Graph readiness: cannot load graph '{graph}': {exc}", file=sys.stderr)
             return 1
 
-    payload = {
+    payload: dict[str, Any] = {
         "version": __version__,
         "core_ok": core_ok,
         "execute_ready": tools_ok,

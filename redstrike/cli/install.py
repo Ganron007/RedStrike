@@ -106,12 +106,15 @@ def _apply(*, only: str | None, as_json: bool, venv: str | None = None) -> int:
         # recipes still run normally; pip recipes go into the venv.
         setup = runner.run(["python3", "-m", "venv", venv], timeout_seconds=300)
         if setup.return_code != 0:
-            payload = {
+            error_payload = {
                 "target": _target_label(),
                 "venv": venv,
                 "error": f"python3 -m venv failed: {(setup.stderr or '').strip()[:200]}",
             }
-            print(json.dumps(payload, indent=2) if as_json else payload["error"], file=sys.stdout if as_json else sys.stderr)
+            print(
+                json.dumps(error_payload, indent=2) if as_json else error_payload["error"],
+                file=sys.stdout if as_json else sys.stderr,
+            )
             return 1
         venv_prefix = [f"{venv}/bin"] if not venv.endswith("/bin") else [venv]
         if not as_json:
