@@ -5,10 +5,11 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from redstrike.core.audit import audit_event
 from redstrike.core.models import EngagementMode
 from redstrike.core.policy import ScopePolicy
 from redstrike.core.runner import CommandRunner, redact_argv
-from redstrike.core.secrets import scrub_output
+from redstrike.core.secrets import mask_secret, scrub_output
 from redstrike.runtime.graph import (
     CLOUD_TARGET_ARG_KEYS,
     cloud_targets_from_args,
@@ -224,6 +225,12 @@ def intent_execute(
     if not policy.ungated:
         raise PermissionError("intent execute requires --ungated (scope-gated lab mode)")
     if hitl_required("autonomous", policy=policy):
+        audit_event(
+            "hitl_blocked",
+            route="/builders/execute",
+            intent=req.intent,
+            reason="operator approval required for direct intent execute",
+        )
         raise PermissionError(
             "intent execute is blocked while operator approval is required; "
             "the standalone API has no per-command approval endpoint"
@@ -300,12 +307,7 @@ def campaign_run_phase(
     )
 
 
-def _mask(value: str | None) -> str | None:
-    if not value:
-        return None
-    if len(value) <= 6:
-        return "***"
-    return f"{value[:4]}…{value[-2:]} ({len(value)} chars)"
+
 
 
 def campaign_status(req: CampaignStatusRequest) -> dict[str, Any]:
@@ -330,9 +332,9 @@ def campaign_status(req: CampaignStatusRequest) -> dict[str, Any]:
             "has_password": bool(cred.password),
             "has_nt_hash": bool(cred.nt_hash),
             "has_token": bool(cred.token),
-            "password_mask": _mask(cred.password),
-            "nt_hash_mask": _mask(cred.nt_hash),
-            "token_mask": _mask(cred.token),
+            "password_mask": mask_secret(cred.password),
+            "nt_hash_mask": mask_secret(cred.nt_hash),
+            "token_mask": mask_secret(cred.token),
             "expires_at": cred.expires_at,
         }
         for cred in (ledger.get(name) for name in ledger.names())
@@ -384,6 +386,12 @@ def campaign_credential_reveal(req: CredentialRevealRequest) -> dict[str, Any]:
         }
     )
     store.save(state)
+    audit_event(
+        "credential_revealed",
+        engagement_id=req.engagement_id,
+        name=req.name,
+        cred_type=cred.cred_type or ("token" if cred.token else ("nt_hash" if cred.nt_hash else "password")),
+    )
     return {
         "name": cred.name,
         "username": cred.username,
@@ -644,6 +652,7 @@ def campaign_graph(req: CampaignGraphRequest) -> dict[str, Any]:
                 "branch": node.branch,
                 "intent": node.intent,
                 "intent_args": node.intent_args,
+                "script": node.script,
                 "success_marker": node.success_marker,
                 "success_json": node.success_json,
                 "fail_patterns": list(node.fail_patterns),
@@ -793,6 +802,15 @@ def c2_execute_assembly(
         from redstrike.c2 import get_c2_client
         client = get_c2_client(req.backend, endpoint=req.endpoint)
     res = client.execute_assembly(req.session_id, req.assembly, req.args, timeout_seconds=req.timeout_seconds)
+    audit_event(
+        "c2_dispatched",
+        operation="execute_assembly",
+        backend=req.backend,
+        session_id=req.session_id,
+        target=req.target,
+        ok=res.success,
+        return_code=res.return_code,
+    )
     return {
         "ok": res.success,
         "return_code": res.return_code,
@@ -807,6 +825,15 @@ def c2_shell(req: C2ShellRequest, *, client: Any | None = None) -> dict[str, Any
         from redstrike.c2 import get_c2_client
         client = get_c2_client(req.backend, endpoint=req.endpoint)
     res = client.shell(req.session_id, req.command, timeout_seconds=req.timeout_seconds)
+    audit_event(
+        "c2_dispatched",
+        operation="shell",
+        backend=req.backend,
+        session_id=req.session_id,
+        target=req.target,
+        ok=res.success,
+        return_code=res.return_code,
+    )
     return {
         "ok": res.success,
         "return_code": res.return_code,
@@ -821,6 +848,15 @@ def c2_psexec(req: C2PsExecRequest, *, client: Any | None = None) -> dict[str, A
         from redstrike.c2 import get_c2_client
         client = get_c2_client(req.backend, endpoint=req.endpoint)
     res = client.psexec(req.session_id, req.target, req.service_name, req.bin_path, timeout_seconds=req.timeout_seconds)
+    audit_event(
+        "c2_dispatched",
+        operation="psexec",
+        backend=req.backend,
+        session_id=req.session_id,
+        target=req.target,
+        ok=res.success,
+        return_code=res.return_code,
+    )
     return {
         "ok": res.success,
         "return_code": res.return_code,
@@ -1000,10 +1036,19 @@ def c2_stack_task(
         from redstrike.c2.stack import C2StackClient
         client = C2StackClient(endpoint=req.endpoint)
 
-    return client.task(
+    result = client.task(
         backend=req.backend,
         session_id=req.session_id,
         command=req.command,
         wait=req.wait,
         callback_id=req.callback_id,
     )
+    audit_event(
+        "c2_dispatched",
+        operation="stack_task",
+        backend=req.backend,
+        session_id=req.session_id,
+        target=req.target,
+        ok=bool(result.get("ok", True)) if isinstance(result, dict) else False,
+    )
+    return result

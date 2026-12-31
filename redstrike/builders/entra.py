@@ -54,24 +54,38 @@ class EntraBuilder:
     def az_login_service_principal(
         self,
         *,
-        app_id: str,
-        secret: str | SecretStr,
+        app_id: str | None = None,
+        secret: str | SecretStr | None = None,
         tenant: str,
         allow_no_subscriptions: bool = True,
+        username: str | None = None,
+        password: str | SecretStr | None = None,
     ) -> list[str]:
         """Service-principal sign-in (flags per Microsoft Learn `az login`).
 
         ``--allow-no-subscriptions`` supports tenant-level-only work (``az ad``,
-        Graph) without an Azure subscription.
+        Graph) without an Azure subscription. ``username`` / ``password`` are
+        credential-ledger aliases for ``app_id`` / ``secret`` so ``requires_cred``
+        and ``merge_cred`` can auto-wire service-principal credentials.
         """
+        resolved_app_id = app_id or username
+        resolved_secret = secret if secret is not None else password
+        if not resolved_app_id:
+            raise ValueError(
+                "az_login_service_principal requires app_id (or username alias)"
+            )
+        if resolved_secret is None:
+            raise ValueError(
+                "az_login_service_principal requires secret (or password alias)"
+            )
         argv = [
             self.binary,
             "login",
             "--service-principal",
             "--username",
-            app_id,
+            resolved_app_id,
             "--password",
-            secret_value(secret) or "",
+            secret_value(resolved_secret) or "",
             "--tenant",
             tenant,
         ]

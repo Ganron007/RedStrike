@@ -381,6 +381,8 @@ def test_autonomous_auto_approvals_not_persisted(tmp_path: Path, monkeypatch):
     )
     # In-process: gates are approved so the run proceeds ungated.
     assert session.state.is_approved("dcsync") is True
+    # Persist an explicit initialized state; auto-approvals stay process-local.
+    session.start()
     # On disk: no phantom approvals a later gated run would inherit.
     reloaded = EngagementStore("test-autonomous-approvals", root=tmp_path).load()
     assert reloaded is not None

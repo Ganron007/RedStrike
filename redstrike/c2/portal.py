@@ -1,35 +1,20 @@
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 import time
 from datetime import datetime, timezone
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from redstrike.c2.base import BaseC2Client
+from redstrike.c2.base import BaseC2Client, key_transport_allowed
 from redstrike.core.models import C2Backend, C2Session, CommandResult
 from redstrike.core.runner import redact_argv
 
 _DEFAULT_TIMEOUT = 30
 _POLL_INTERVAL = 5
-
-
-def _key_transport_allowed(endpoint: str) -> bool:
-    """Never send the operator key to a remote cleartext HTTP endpoint."""
-    parsed = urlsplit(endpoint)
-    if parsed.scheme.lower() != "http":
-        return True
-    host = (parsed.hostname or "").casefold()
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 # Backends whose operator surface is the C2Stack Flight Control portal. The
 # frameworks with a direct operator protocol (sliver CLI, meridian CLI,
@@ -97,7 +82,7 @@ class PortalClient(BaseC2Client):
 
     # ------------------------------------------------------------------ HTTP
     def _get_json(self, path: str, timeout: int = _DEFAULT_TIMEOUT) -> dict[str, Any] | None:
-        if self.api_key and not _key_transport_allowed(self.endpoint):
+        if self.api_key and not key_transport_allowed(self.endpoint):
             return {"ok": False, "error": "refusing to send C2STACK_API_KEY over off-host HTTP; use HTTPS"}
         headers = {"X-API-Key": self.api_key} if self.api_key else {}
         req = Request(self.endpoint + path, headers=headers, method="GET")
@@ -110,7 +95,7 @@ class PortalClient(BaseC2Client):
             return {"ok": False, "error": str(exc)}
 
     def _post_json(self, path: str, payload: dict[str, Any], timeout: int = 60) -> dict[str, Any] | None:
-        if self.api_key and not _key_transport_allowed(self.endpoint):
+        if self.api_key and not key_transport_allowed(self.endpoint):
             return {"ok": False, "error": "refusing to send C2STACK_API_KEY over off-host HTTP; use HTTPS"}
         body = json.dumps(payload).encode()
         req = Request(
@@ -285,7 +270,9 @@ class PortalClient(BaseC2Client):
         )
 
     def _adaptix_tasks(self, agent_id: str) -> list[dict[str, Any]]:
-        data = self._get_json(f"/api/ops/adaptix/results?agent_id={agent_id}&limit=25")
+        data = self._get_json(
+            f"/api/ops/adaptix/results?agent_id={quote(str(agent_id), safe='')}&limit=25"
+        )
         tasks = data.get("tasks") if isinstance(data, dict) else None
         return tasks if isinstance(tasks, list) else []
 

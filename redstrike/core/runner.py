@@ -293,6 +293,16 @@ class CommandRunner:
         if client is None:
             client = get_c2_client(backend)
 
+        from redstrike.core.audit import audit_event
+
+        audit_event(
+            "c2_dispatched",
+            operation=(spec.c2_task_type.value if spec.c2_task_type else "unknown"),
+            backend=backend.value if isinstance(backend, C2Backend) else str(backend),
+            session_id=spec.session_id,
+            target=(spec.args[0] if spec.c2_task_type == C2TaskType.PSEXEC and spec.args else None),
+        )
+
         if spec.c2_task_type == C2TaskType.EXECUTE_ASSEMBLY:
             return client.execute_assembly(
                 session_id=spec.session_id or "",
@@ -371,13 +381,27 @@ class CommandRunner:
         timeout = timeout_seconds or self.timeout_seconds
         started = time.monotonic()
         data = json.dumps(spec.body).encode("utf-8") if spec.body is not None else None
+        display_cmd = spec.to_display_command()
+        import urllib.parse
+
+        parsed_url = urllib.parse.urlsplit(spec.url or "")
+        if parsed_url.scheme.lower() not in {"http", "https"} or not parsed_url.netloc:
+            return CommandResult(
+                command=redact_argv(display_cmd),
+                return_code=2,
+                stdout="",
+                stderr=(
+                    f"unsupported HTTP URL scheme '{parsed_url.scheme or '(none)'}'; "
+                    "only http/https URLs are allowed"
+                ),
+                duration_seconds=time.monotonic() - started,
+            )
         req = urllib.request.Request(
             spec.url or "",
             data=data,
             headers=spec.headers,
             method=spec.method.upper(),
         )
-        display_cmd = spec.to_display_command()
 
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:

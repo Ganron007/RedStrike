@@ -77,6 +77,7 @@ class MythicClient(BaseC2Client):
         self.postgres_db = postgres_db
         self.postgres_user = postgres_user
         self.timeout_seconds = timeout_seconds
+        self.last_error: str | None = None
         self._jwt: str | None = None
         self._jwt_expires: float = 0.0
 
@@ -86,18 +87,20 @@ class MythicClient(BaseC2Client):
         if self.api_key:
             return self.api_key
         if not self.username or not self.password:
-            raise MythicAuthConfigurationError(
+            message = (
                 "Mythic tasking requires MYTHIC_API_KEY or MYTHIC_USERNAME and MYTHIC_PASSWORD"
             )
+            self.last_error = message
+            raise MythicAuthConfigurationError(message)
         if self._jwt and time.monotonic() < self._jwt_expires:
             return self._jwt
         return self._login()
 
     def _login(self) -> str | None:
         if not self.username or not self.password:
-            raise MythicAuthConfigurationError(
-                "Mythic login requires MYTHIC_USERNAME and MYTHIC_PASSWORD"
-            )
+            message = "Mythic login requires MYTHIC_USERNAME and MYTHIC_PASSWORD"
+            self.last_error = message
+            raise MythicAuthConfigurationError(message)
         body = json.dumps(
             {"username": self.username, "password": self.password}
         ).encode()
@@ -109,6 +112,7 @@ class MythicClient(BaseC2Client):
             self._jwt = token
             self._jwt_expires = time.monotonic() + 3600 - _AUTH_GRACE
             return token
+        self.last_error = str(resp.get("error") or "Mythic login failed")
         return None
 
     def _auth_headers(self) -> dict[str, str]:
@@ -132,10 +136,14 @@ class MythicClient(BaseC2Client):
         req = Request(url, data=body, headers=headers or {}, method="POST")
         try:
             with urlopen(req, timeout=_DEFAULT_TIMEOUT) as resp:
+                self.last_error = None
                 return json.loads(resp.read().decode("utf-8", errors="replace"))
         except HTTPError as exc:
-            return {"status": "error", "error": f"HTTP {exc.code}: {exc.read().decode('utf-8', errors='replace')[:200]}"}
+            detail = exc.read().decode("utf-8", errors="replace")[:200]
+            self.last_error = f"HTTP {exc.code}: {detail}"
+            return {"status": "error", "error": f"HTTP {exc.code}: {detail}"}
         except (URLError, OSError, json.JSONDecodeError) as exc:
+            self.last_error = f"mythic HTTP error: {exc}"
             return {"status": "error", "error": str(exc)}
 
     # ----------------------------------------------------------------- files
@@ -150,9 +158,11 @@ class MythicClient(BaseC2Client):
 
         try:
             token = self._ensure_auth()
-        except MythicAuthConfigurationError:
+        except MythicAuthConfigurationError as exc:
+            self.last_error = str(exc)
             return None
         if not token:
+            self.last_error = "Mythic authentication failed; refusing unauthenticated upload"
             return None
         boundary = "----redstrike" + uuid.uuid4().hex
         crlf = "\r\n"
@@ -178,11 +188,16 @@ class MythicClient(BaseC2Client):
         )
         try:
             with urlopen(req, timeout=120) as resp:
+                self.last_error = None
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        except (HTTPError, URLError, OSError, json.JSONDecodeError):
+        except (HTTPError, URLError, OSError, json.JSONDecodeError) as exc:
+            self.last_error = f"mythic upload failed: {exc}"
             return None
         agent_file_id = data.get("agent_file_id")
-        return str(agent_file_id) if agent_file_id else None
+        if not agent_file_id:
+            self.last_error = "mythic upload returned no agent_file_id"
+            return None
+        return str(agent_file_id)
 
     # ------------------------------------------------------------------ psql
     def _psql(self, query: str) -> list[dict[str, Any]]:
@@ -197,8 +212,21 @@ class MythicClient(BaseC2Client):
             completed = subprocess.run(
                 cmd, shell=False, check=False, capture_output=True, timeout=_DEFAULT_TIMEOUT
             )
-        except (FileNotFoundError, subprocess.TimeoutExpired):
+        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+            self.last_error = f"mythic psql failed: {exc}"
             return []
+        if completed.returncode != 0:
+            detail = (
+                completed.stderr.decode("utf-8", errors="replace").strip()
+                or completed.stdout.decode("utf-8", errors="replace").strip()
+            )[:300]
+            self.last_error = (
+                f"mythic psql exited {completed.returncode}: {detail}"
+                if detail
+                else f"mythic psql exited {completed.returncode}"
+            )
+            return []
+        self.last_error = None
         raw = completed.stdout.decode("utf-8", errors="replace")
         if not raw.strip():
             return []
@@ -281,6 +309,7 @@ class MythicClient(BaseC2Client):
         try:
             headers = self._auth_headers()
         except MythicAuthConfigurationError as exc:
+            self.last_error = str(exc)
             return {"status": "error", "error": str(exc)}
         return self._post("/api/v1.4/create_task_webhook", body, headers=headers)
 
@@ -321,6 +350,7 @@ class MythicClient(BaseC2Client):
                     if not stdout:
                         stdout = str(row.get("stdout") or "")
                     has_error = str(row.get("has_error")).lower() in ("true", "t")
+                    self.last_error = None
                     return CommandResult(
                         command=redact_argv(["mythic", "task", str(task_id)]),
                         return_code=1 if (has_error or status == "error") else 0,
@@ -329,6 +359,7 @@ class MythicClient(BaseC2Client):
                         duration_seconds=time.monotonic() - started,
                     )
             time.sleep(_POLL_INTERVAL)
+        self.last_error = f"task {task_id} did not complete within {timeout}s (beacon interval)"
         return CommandResult(
             command=redact_argv(["mythic", "task", str(task_id)]),
             return_code=124,
@@ -361,6 +392,9 @@ class MythicClient(BaseC2Client):
         # agent treat the JSON blob as the command).
         result = self._create_task(callback_id, "shell", command)
         if result is None:
+            self.last_error = (
+                self.last_error or "failed to create mythic task (connection error)"
+            )
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=1,
@@ -369,15 +403,18 @@ class MythicClient(BaseC2Client):
                 duration_seconds=time.monotonic() - started,
             )
         if result.get("status") != "success":
+            message = result.get("error") or "task creation failed"
+            self.last_error = str(message)
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=1,
                 stdout="",
-                stderr=result.get("error") or "task creation failed",
+                stderr=message,
                 duration_seconds=time.monotonic() - started,
             )
         task_id = result.get("id")
         if not task_id:
+            self.last_error = "task created but no task ID returned"
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=1,
@@ -445,6 +482,9 @@ class MythicClient(BaseC2Client):
         })
         result = self._create_task(callback_id, "execute_assembly", params)
         if result is None:
+            self.last_error = (
+                self.last_error or "failed to create mythic task (connection error)"
+            )
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=1,
@@ -453,15 +493,18 @@ class MythicClient(BaseC2Client):
                 duration_seconds=time.monotonic() - started,
             )
         if result.get("status") != "success":
+            message = result.get("error") or "task creation failed"
+            self.last_error = str(message)
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=1,
                 stdout="",
-                stderr=result.get("error") or "task creation failed",
+                stderr=message,
                 duration_seconds=time.monotonic() - started,
             )
         task_id = result.get("id")
         if not task_id:
+            self.last_error = "task created but no task ID returned"
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=1,

@@ -495,7 +495,7 @@ def create_mcp(api_url: str, api_key: str | None = None):
         beachhead: str = "windows",
         allow_stage: bool = False,
     ) -> dict[str, Any]:
-        """Approve a HITL gate (dcsync|ticket|forest|persistence|acl_write|site_takeover)."""
+        """Approve a HITL gate (dcsync|ticket|forest|persistence|acl_write|site_takeover|cloud_takeover)."""
         return _post(
             api_url,
             "/campaign/approve",

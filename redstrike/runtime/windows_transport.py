@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import os
 import shutil
 
@@ -21,7 +22,13 @@ def _ssh_binary() -> str:
 
 
 def _windows_host() -> str:
-    return windows_host() or "127.0.0.1"
+    host = windows_host()
+    if not host:
+        raise ValueError(
+            "REDSTRIKE_WINDOWS_HOST is not set; refusing Windows SSH execution "
+            "without an explicit beachhead host"
+        )
+    return host
 
 
 def _windows_user() -> str:
@@ -76,6 +83,7 @@ def wrap_argv_for_windows(argv: list[str]) -> list[str]:
     """Wrap a Windows-tool argv for execution on the remote target via OpenSSH."""
     if not argv:
         return argv
+    host = _windows_host()
     if shutil.which(_ssh_binary()) is None:
         raise FileNotFoundError(
             f"REDSTRIKE windows-target SSH transport requires '{_ssh_binary()}' on PATH"
@@ -83,9 +91,10 @@ def wrap_argv_for_windows(argv: list[str]) -> list[str]:
 
     tool = _resolve_remote_tool(argv[0], windows_tools_dir())
     remote_ps = " ".join(_quote_ps(part) for part in [tool, *argv[1:]])
+    script = f"& {{ {remote_ps} }}; exit $LASTEXITCODE"
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     remote_cmd = (
-        f"powershell -NoProfile -ExecutionPolicy Bypass -Command "
-        f'"& {{ {remote_ps} }}; exit $LASTEXITCODE"'
+        f"powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}"
     )
 
     ssh_argv = [_ssh_binary()]
@@ -105,7 +114,7 @@ def wrap_argv_for_windows(argv: list[str]) -> list[str]:
         [
             "-o",
             "BatchMode=yes",
-            f"{_windows_user()}@{_windows_host()}",
+            f"{_windows_user()}@{host}",
             remote_cmd,
         ]
     )

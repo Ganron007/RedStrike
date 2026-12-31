@@ -817,7 +817,7 @@ def test_service_persists_evidence_and_findings(tmp_path: Path, monkeypatch) -> 
     assert len(store.evidence()) == 1
     assert len(store.findings()) == 1
 
-    CampaignSession("ev-eng", ledger_root=tmp_path / "engagements")
+    CampaignSession("ev-eng", ledger_root=tmp_path / "engagements").start()
     bundle = load_engagement_bundle("ev-eng", root=tmp_path / "engagements")
     assert bundle["summary"]["findings"] == 1
     assert bundle["summary"]["evidence"] == 1

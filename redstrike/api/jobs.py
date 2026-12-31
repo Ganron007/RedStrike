@@ -103,6 +103,7 @@ class JobStore:
                 request.domain or "",
                 request.mode.value,
                 request.username or "",
+                request.engagement_id or "",
             ]
         )
 
@@ -137,15 +138,25 @@ class JobStore:
     def _execute(
         self, job: Job, request: ADRequest, worker: Callable[[ADRequest], OperationResponse]
     ) -> None:
-        job.status = JobStatus.RUNNING
-        job.started_at = _now()
+        with self._lock:
+            job.status = JobStatus.RUNNING
+            job.started_at = _now()
+        response: OperationResponse | None = None
+        error: str | None = None
         try:
-            job.response = worker(request)
-            job.status = JobStatus.COMPLETED
+            response = worker(request)
         except Exception as exc:  # noqa: BLE001 - capture any worker failure into job state
-            job.error = str(exc)
-            job.status = JobStatus.FAILED
-        job.finished_at = _now()
+            error = str(exc)
+        with self._lock:
+            if error is not None:
+                job.error = error
+                job.status = JobStatus.FAILED
+            else:
+                job.response = response
+                job.status = JobStatus.COMPLETED
+            job.finished_at = _now()
 
     def get(self, job_id: str) -> Job | None:
-        return self._jobs.get(job_id)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            return job.model_copy() if job is not None else None

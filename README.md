@@ -286,10 +286,11 @@ The cockpit renders the attack graph (Cytoscape) with live node states (pending 
 
 ### Reference agent loop (`examples/agent/redstrike_agent.py`)
 
-A ~120-line example of driving RedStrike the way an LLM agent would — over the same gated REST endpoints an operator uses, so scope policy, HITL gates, and the audit trail apply identically. Ships with a deterministic offline stub (always picks the top recommendation — the replay/eval regression target) plus an optional Anthropic provider:
+A self-contained example of driving RedStrike the way an LLM agent would - over the same gated REST endpoints an operator uses, so scope policy, HITL gates, and the audit trail apply identically. Ships with a deterministic offline stub (always picks the top recommendation - the replay/eval regression target) plus an optional Anthropic provider. Pass `--api-key` (or set `REDSTRIKE_API_KEY`) when talking to a key-protected API; without `--execute` it previews each actionable node once and exits 0:
 
 ```bash
 python examples/agent/redstrike_agent.py --api http://127.0.0.1:8890 --engage demo --offline
+# protected API: add --api-key "$REDSTRIKE_API_KEY" (or export REDSTRIKE_API_KEY)
 ```
 
 The agent **never bypasses a gate**: when a run pauses for approval, the loop stops and reports. Pair it with `redstrike replay` for a repeatable eval: record a live run (`--record-replay`), then check the agent reaches the same verified end-state.
@@ -300,7 +301,7 @@ The agent **never bypasses a gate**: when a run pauses for approval, the loop st
 
 - **Default Profile (`gated`):** High-risk actions require explicit human operator approval.
 - **Strict Scope Enforcement:** Out-of-scope targets and domains are rejected before any network traffic is generated.
-- **Fail-Closed Verification:** Steps require non-zero return codes, expected markers, and absence of failure patterns.
+- **Fail-Closed Verification:** Steps require zero return codes (`return_code == 0`), expected markers, and absence of failure patterns.
 - **Teardown Queue:** Nodes declare their own reversible cleanup (`teardown: {description, command}`); verified executions register the action and `redstrike campaign teardown` lists or executes it (operator-gated).
 - **Zero Shell Injection:** All tool invocations use structured argument lists (`shell=False`) with real-time credential redaction in logs and streams.
 

@@ -116,6 +116,14 @@ class EngagementState:
                     "ts": datetime.now(timezone.utc).isoformat(),
                 }
             )
+            from redstrike.core.audit import audit_event
+
+            audit_event(
+                "hitl_approved",
+                engagement_id=self.engagement_id,
+                gate=value,
+                note=note or "",
+            )
         else:
             self._auto_approved.add(value)
         if self.pending_gate == value:

@@ -7,7 +7,12 @@ from typing import Any
 
 from redstrike.core.policy import ScopePolicy, load_scope_policy
 from redstrike.runtime.beachhead import Beachhead, OperatorMode, detect_default_operator
-from redstrike.runtime.hitl import KNOWN_GATES, EngagementStore, hitl_required
+from redstrike.runtime.hitl import (
+    KNOWN_GATES,
+    EngagementState,
+    EngagementStore,
+    hitl_required,
+)
 from redstrike.runtime.orchestrator import CampaignOrchestrator, StepResult
 
 
@@ -97,14 +102,22 @@ class CampaignSession:
         self.record_replay = record_replay
         self.allow_drift = allow_drift
         self.store = EngagementStore(engagement_id, root=ledger_root)
-        self.state = self.store.get_or_create(
-            beachhead=beachhead,
-            allow_stage=allow_stage,
-            operator=self.operator.value,
-        )
-        self.state.beachhead = beachhead
-        self.state.operator = self.operator.value
-        self.state.allow_stage = allow_stage
+        self._requested_beachhead = beachhead
+        self._requested_operator = self.operator.value
+        self._requested_allow_stage = allow_stage
+        self._requested_seed_path = seed_path
+        self._initialized = False
+        existing = self.store.load()
+        self._has_state = existing is not None
+        if existing is not None:
+            self.state = existing
+        else:
+            self.state = EngagementState(
+                engagement_id=engagement_id,
+                beachhead=beachhead,
+                operator=self.operator.value,
+                allow_stage=allow_stage,
+            )
         if not hitl_required(self.profile, policy=self.scope_policy):
             # Process-local auto-approval only: persisting wildcard approvals
             # would silently pre-approve a LATER gated run of this engagement.
@@ -114,8 +127,23 @@ class CampaignSession:
                     note="HITL auto-approved (autonomous profile or ungated)",
                     persist=False,
                 )
+
+    def _ensure_initialized(self) -> None:
+        """Persist requested configuration + seed ledger on mutable start/run.
+
+        Construction itself is read-only: it loads an existing state (or keeps
+        an in-memory placeholder) so status/teardown-list/approve never create
+        or overwrite files for an engagement that has not been started.
+        """
+        if self._initialized:
+            return
+        self.state.beachhead = self._requested_beachhead
+        self.state.operator = self._requested_operator
+        self.state.allow_stage = self._requested_allow_stage
         self.store.save(self.state)
-        self._seed(seed_path)
+        self._seed(self._requested_seed_path)
+        self._has_state = True
+        self._initialized = True
 
     def _seed(self, seed_path: Path | str | None) -> None:
         path = Path(seed_path) if seed_path else default_seed_path()
@@ -127,7 +155,7 @@ class CampaignSession:
         return CampaignOrchestrator(
             engagement_id=self.engagement_id,
             beachhead=self.state.beachhead,
-            operator=self.operator,
+            operator=self.state.operator,
             automation_root=self.automation_root,
             graph_path=self.graph_path,
             ledger_root=self.ledger_root,
@@ -155,13 +183,14 @@ class CampaignSession:
         return self.scope_policy
 
     def start(self) -> dict[str, Any]:
+        self._ensure_initialized()
         self.state.status = "running"
         self.store.save(self.state)
         return {
             "ok": True,
             "engagement_id": self.engagement_id,
             "beachhead": self.state.beachhead,
-            "operator": self.operator.value,
+            "operator": self.state.operator,
             "allow_stage": self.state.allow_stage,
             "approved_gates": list(self.state.approved_gates),
             "known_gates": sorted(KNOWN_GATES),
@@ -170,6 +199,10 @@ class CampaignSession:
         }
 
     def approve(self, gate: str, *, note: str | None = None) -> dict[str, Any]:
+        if not self._has_state and not self._initialized:
+            raise FileNotFoundError(
+                f"engagement '{self.engagement_id}' does not exist; start it before approving gates"
+            )
         self.state.approve(gate, note=note)
         self.store.save(self.state)
         return {
@@ -193,6 +226,7 @@ class CampaignSession:
         rerun: bool = False,
         record_replay: bool = False,
     ) -> dict[str, Any]:
+        self._ensure_initialized()
         effective_profile = profile or self.profile
         if not hitl_required(effective_profile, policy=self.scope_policy):
             stop_on_hitl = False
@@ -224,7 +258,7 @@ class CampaignSession:
             "known_gates": sorted(KNOWN_GATES),
             "hitl_required": hitl_required(self.profile, policy=self.scope_policy),
             "beachhead": Beachhead(state.beachhead).value,
-            "operator": self.operator.value,
+            "operator": state.operator,
             "branches": sorted(orch.branches),
             "preflight": orch.preflight().to_dict(),
         }

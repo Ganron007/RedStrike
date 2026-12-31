@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from redstrike import __version__
 from redstrike.ad.service import ActiveDirectoryAssessmentService
+from redstrike.core.audit import audit_event
 from redstrike.api.campaign import (
     C2ExecuteAssemblyRequest,
     C2ListSessionsRequest,
@@ -302,12 +303,59 @@ def create_app(
     app.state.policy = policy
     app.state.ungated = bool(policy.ungated)
 
+    @app.exception_handler(HTTPException)
+    async def http_exception_handler(
+        http_request: Request, exc: HTTPException
+    ) -> JSONResponse:
+        event_name = {401: "auth_denied", 403: "scope_denied", 429: "rate_limited"}.get(
+            exc.status_code
+        )
+        if event_name:
+            client_host = http_request.client.host if http_request.client else None
+            audit_event(
+                event_name,
+                status_code=exc.status_code,
+                method=http_request.method,
+                route=http_request.url.path,
+                caller=client_host or "unknown",
+                detail=str(exc.detail),
+            )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+            headers=getattr(exc, "headers", None),
+        )
+
     @app.exception_handler(RateLimitExceededError)
-    async def rate_limit_handler(_request: Request, exc: RateLimitExceededError) -> JSONResponse:
+    async def rate_limit_handler(
+        http_request: Request, exc: RateLimitExceededError
+    ) -> JSONResponse:
+        client_host = http_request.client.host if http_request.client else None
+        audit_event(
+            "rate_limited",
+            status_code=429,
+            kind="rate_limit",
+            method=http_request.method,
+            route=http_request.url.path,
+            caller=client_host or "unknown",
+            detail=str(exc),
+        )
         return JSONResponse(status_code=429, content={"detail": str(exc)})
 
     @app.exception_handler(GuardrailViolationError)
-    async def guardrail_handler(_request: Request, exc: GuardrailViolationError) -> JSONResponse:
+    async def guardrail_handler(
+        http_request: Request, exc: GuardrailViolationError
+    ) -> JSONResponse:
+        client_host = http_request.client.host if http_request.client else None
+        audit_event(
+            "rate_limited",
+            status_code=429,
+            kind="guardrail",
+            method=http_request.method,
+            route=http_request.url.path,
+            caller=client_host or "unknown",
+            detail=str(exc),
+        )
         return JSONResponse(status_code=429, content={"detail": str(exc)})
 
     @app.middleware("http")
@@ -492,6 +540,8 @@ def create_app(
         _require_auth(http_request, x_api_key)
         try:
             return campaign_approve(payload)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -703,6 +753,12 @@ def create_app(
                 detail="High-risk C2 operation forbidden by current scope policy (allow_high_risk=false)",
             )
         if hitl_required("autonomous" if policy.ungated else "gated", policy=policy):
+            audit_event(
+                "hitl_blocked",
+                route="/c2/direct",
+                gate="direct_c2",
+                reason="explicitly ungated server profile required",
+            )
             raise HTTPException(
                 status_code=403,
                 detail=(

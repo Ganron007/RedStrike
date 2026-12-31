@@ -159,6 +159,7 @@ class SliverClient(BaseC2Client):
         self.sliver_binary = sliver_binary
         self.timeout_seconds = timeout_seconds
         self.shell_path = shell_path
+        self.last_error: str | None = None
         self._session_os: dict[str, str] = {}
         self._imported = False
 
@@ -190,30 +191,45 @@ class SliverClient(BaseC2Client):
             return None
         missing = self._missing_binary()
         if missing:
+            self.last_error = missing
             return missing
         if self.config_path and self.config_path.exists():
-            _, out, err = self._run([self.sliver_binary, "import", str(self.config_path)], 30)
+            try:
+                _, out, err = self._run([self.sliver_binary, "import", str(self.config_path)], 30)
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                message = f"sliver-client import failed: {exc}"
+                self.last_error = message
+                return message
             if "Config imported" not in out and "error" in err.lower() and "already" not in err.lower():
-                return f"sliver-client import failed: {err or out}".strip()
+                message = f"sliver-client import failed: {err or out}".strip()
+                self.last_error = message
+                return message
         self._imported = True
+        self.last_error = None
         return None
 
     # ------------------------------------------------------------- interface
     def list_sessions(self) -> list[C2Session]:
         err = self._ensure_import()
         if err:
+            self.last_error = err
             return []
         rc_file = Path(tempfile.gettempdir()) / f"redstrike-sliver-rc-{os.getpid()}.txt"
         rc_file.write_text("sessions\nbeacons\nexit\n", encoding="utf-8")
         try:
-            _, out, _ = self._run(
-                [self.sliver_binary, "console", "--rc", str(rc_file)], self.timeout_seconds
-            )
+            try:
+                _, out, _ = self._run(
+                    [self.sliver_binary, "console", "--rc", str(rc_file)], self.timeout_seconds
+                )
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                self.last_error = f"sliver-client console failed: {exc}"
+                return []
         finally:
             try:
                 rc_file.unlink(missing_ok=True)
             except OSError:
                 pass
+        self.last_error = None
 
         sessions: list[C2Session] = []
         for row in _parse_table(out):
@@ -236,6 +252,7 @@ class SliverClient(BaseC2Client):
         started = time.monotonic()
         missing = self._missing_binary()
         if missing:
+            self.last_error = missing
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=1,
@@ -244,6 +261,7 @@ class SliverClient(BaseC2Client):
                 duration_seconds=time.monotonic() - started,
             )
         if not assembly:
+            self.last_error = "no assembly path provided"
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=2,
@@ -257,6 +275,7 @@ class SliverClient(BaseC2Client):
         cmd.extend(["-t", str(timeout_seconds)])
         try:
             rc, out, err = self._run(cmd, timeout_seconds + 10)
+            self.last_error = None if rc == 0 else (err or f"sliver-client exited {rc}")
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=rc,
@@ -265,6 +284,7 @@ class SliverClient(BaseC2Client):
                 duration_seconds=time.monotonic() - started,
             )
         except subprocess.TimeoutExpired as exc:
+            self.last_error = "sliver-client execute-assembly timed out"
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=124,
@@ -272,6 +292,15 @@ class SliverClient(BaseC2Client):
                 stderr=decode_captured(exc.stderr),
                 duration_seconds=time.monotonic() - started,
                 timed_out=True,
+            )
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            self.last_error = f"sliver-client execute-assembly failed: {exc}"
+            return CommandResult(
+                command=redact_argv(display_cmd),
+                return_code=1,
+                stdout="",
+                stderr=str(exc),
+                duration_seconds=time.monotonic() - started,
             )
 
     def shell(
@@ -307,6 +336,7 @@ class SliverClient(BaseC2Client):
         started = time.monotonic()
         missing = self._missing_binary()
         if missing:
+            self.last_error = missing
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=1,
@@ -321,6 +351,7 @@ class SliverClient(BaseC2Client):
         cmd.extend(["-t", str(timeout_seconds)])
         try:
             rc, out, err = self._run(cmd, timeout_seconds + 10)
+            self.last_error = None if rc == 0 else (err or f"sliver-client exited {rc}")
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=rc,
@@ -329,6 +360,7 @@ class SliverClient(BaseC2Client):
                 duration_seconds=time.monotonic() - started,
             )
         except subprocess.TimeoutExpired as exc:
+            self.last_error = "sliver-client execute timed out"
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=124,
@@ -336,6 +368,15 @@ class SliverClient(BaseC2Client):
                 stderr=decode_captured(exc.stderr),
                 duration_seconds=time.monotonic() - started,
                 timed_out=True,
+            )
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            self.last_error = f"sliver-client execute failed: {exc}"
+            return CommandResult(
+                command=redact_argv(display_cmd),
+                return_code=1,
+                stdout="",
+                stderr=str(exc),
+                duration_seconds=time.monotonic() - started,
             )
 
     def psexec(

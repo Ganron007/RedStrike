@@ -479,7 +479,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "approve":
-        _print(session.approve(args.gate, note=args.note), as_json=args.json)
+        try:
+            data = session.approve(args.gate, note=args.note)
+        except (OSError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        _print(data, as_json=args.json)
         return 0
 
     if args.command == "teardown":

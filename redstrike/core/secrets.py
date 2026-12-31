@@ -60,6 +60,15 @@ def raw_output_requested() -> bool:
     return os.environ.get("REDSTRIKE_RAW_OUTPUT", "").strip().lower() in {"1", "true", "yes"}
 
 
+def mask_secret(value: str | None) -> str | None:
+    """Return a shape-only mask for a secret value (never the raw value)."""
+    if not value:
+        return None
+    if len(value) <= 6:
+        return "***"
+    return f"{value[:4]}…{value[-2:]} ({len(value)} chars)"
+
+
 def extract_secrets(text: str) -> list[ParsedSecret]:
     """High-precision credential extraction (no positional guessing)."""
     if not text:

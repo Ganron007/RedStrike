@@ -478,17 +478,18 @@ function openInspector(nodeId) {
   if (dlIntent) {
     dlIntent.innerHTML = `
       <dt>Intent</dt><dd><code>${esc(node.intent || "custom")}</code></dd>
-      <dt>Teardown Action</dt><dd>${node.teardown ? `<code>${esc(node.teardown.action)}</code>: ${esc(node.teardown.description || "")}` : "None"}</dd>
+      <dt>Teardown</dt><dd>${node.teardown ? esc(node.teardown.description || "Declared") : "None"}</dd>
     `;
   }
 
   // Populate Verification
   const dlVerify = $("inspVerifyDl");
   if (dlVerify) {
+    const failPatterns = Array.isArray(node.fail_patterns) ? node.fail_patterns : [];
     dlVerify.innerHTML = `
       <dt>Marker</dt><dd>${node.success_marker ? `<code>${esc(node.success_marker)}</code>` : "None"}</dd>
       <dt>JSON Validation</dt><dd>${node.success_json ? `<pre style="font-size:10px">${esc(JSON.stringify(node.success_json, null, 2))}</pre>` : "None"}</dd>
-      <dt>Check Command</dt><dd>${node.check_command ? `<code>${esc(JSON.stringify(node.check_command))}</code>` : "None"}</dd>
+      <dt>Fail Patterns</dt><dd>${failPatterns.length ? `<code>${esc(JSON.stringify(failPatterns))}</code>` : "None"}</dd>
     `;
   }
 
@@ -840,10 +841,15 @@ function renderC2Fleet() {
 
 
 /* ================= LIVE JOURNAL (TERMINAL & SSE) ================= */
-function toggleSSE() {
+async function toggleSSE() {
   if (state.sse) {
-    state.sse.close();
+    const controller = state.sse;
     state.sse = null;
+    try {
+      controller.abort();
+    } catch {
+      // controller may already be closed
+    }
     const btn = $("btnToggleSSE");
     if (btn) btn.classList.remove("active");
     if ($("sseBtnLabel")) $("sseBtnLabel").textContent = "Live Stream: Off";
@@ -853,31 +859,88 @@ function toggleSSE() {
 
   const engage = state.engagement || "demo";
   const url = `${state.apiBase || ""}/campaign/events/${encodeURIComponent(engage)}?follow_seconds=120`;
-  const es = new EventSource(url);
-  state.sse = es;
+  const controller = new AbortController();
+  state.sse = controller;
 
   const btn = $("btnToggleSSE");
   if (btn) btn.classList.add("active");
   if ($("sseBtnLabel")) $("sseBtnLabel").textContent = "Live Stream: Active";
   showToast("Streaming live activity journal...", "info");
 
-  es.onmessage = (msg) => {
-    let rec;
-    try {
-      rec = JSON.parse(msg.data);
-    } catch {
-      return;
-    }
-    handleJournalRecord(rec);
-  };
+  const headers = { Accept: "text/event-stream" };
+  if (state.apiKey) headers["X-API-Key"] = state.apiKey;
 
-  es.onerror = () => {
-    es.close();
-    state.sse = null;
-    const b = $("btnToggleSSE");
-    if (b) b.classList.remove("active");
-    if ($("sseBtnLabel")) $("sseBtnLabel").textContent = "Live Stream: Off";
-  };
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      throw new Error(`${response.status} ${detail}`.trim());
+    }
+    if (!response.body) throw new Error("streaming response body unavailable");
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let eventType = "message";
+    let dataLines = [];
+
+    const dispatchEvent = () => {
+      const lines = dataLines;
+      const type = eventType;
+      dataLines = [];
+      eventType = "message";
+      if (!lines.length || (type && type !== "message")) return;
+      try {
+        handleJournalRecord(JSON.parse(lines.join("\n")));
+      } catch {
+        // Ignore malformed SSE payloads
+      }
+    };
+
+    const consumeLine = (rawLine) => {
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      if (line === "") {
+        dispatchEvent();
+        return;
+      }
+      if (line.startsWith(":")) return;
+      const sep = line.indexOf(":");
+      const field = sep === -1 ? line : line.slice(0, sep);
+      let value = sep === -1 ? "" : line.slice(sep + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "event") eventType = value;
+      else if (field === "data") dataLines.push(value);
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newline;
+      while ((newline = buffer.indexOf("\n")) !== -1) {
+        consumeLine(buffer.slice(0, newline));
+        buffer = buffer.slice(newline + 1);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer) consumeLine(buffer);
+    dispatchEvent();
+  } catch (err) {
+    if (err && err.name !== "AbortError" && state.sse === controller) {
+      showToast("Live stream error: " + (err.message || "connection failed"), "error");
+    }
+  } finally {
+    if (state.sse === controller) {
+      state.sse = null;
+      const b = $("btnToggleSSE");
+      if (b) b.classList.remove("active");
+      if ($("sseBtnLabel")) $("sseBtnLabel").textContent = "Live Stream: Off";
+    }
+  }
 }
 
 function handleJournalRecord(rec) {
@@ -894,7 +957,17 @@ function handleJournalRecord(rec) {
       state.live[rec.node_id] = rec.verified ? "verified" : "failed";
       playSound(rec.verified ? "success" : "error");
     } else if (rec.event === "step_skip") {
-      state.live[rec.node_id] = rec.verified ? "verified" : "failed";
+      const verifyStatus = String(rec.verify_status || "").toLowerCase();
+      const reason = String(rec.skip_reason || "").toLowerCase();
+      if (rec.verified || verifyStatus === "verified" || reason.includes("resume") || reason.includes("already verified")) {
+        state.live[rec.node_id] = "verified";
+      } else if (verifyStatus === "stub" || reason.includes("stub")) {
+        state.live[rec.node_id] = "stub";
+      } else if (verifyStatus === "gate" || reason.includes("hitl gate") || reason.includes("approval")) {
+        state.live[rec.node_id] = "gated";
+      } else {
+        state.live[rec.node_id] = "pending";
+      }
     }
     restyleGraph();
     if (state.selectedNodeId === rec.node_id) {
@@ -975,8 +1048,9 @@ async function refreshStatus() {
       renderC2Fleet();
     }
 
-    if (st.teardown_actions) {
-      state.teardownActions = st.teardown_actions;
+    const teardown = st.teardown ?? st.teardown_actions;
+    if (teardown !== undefined) {
+      state.teardownActions = Array.isArray(teardown) ? teardown : [];
       renderTeardown();
     }
 
@@ -1064,10 +1138,11 @@ async function runCampaign(live = false) {
     showToast(`Launching ${live ? "LIVE" : "dry-run"} campaign execution (Phase ${phase})...`, "info");
     const res = await api("/campaign/run_phase", { method: "POST", body });
     await refreshStatus();
-    showToast(
-      `Campaign run finished: verified ${res.summary?.verified_count ?? "?"} / ${res.summary?.total ?? "?"} steps`,
-      "success"
-    );
+    const verified = res.verified_count ?? res.summary?.verified_count ?? "?";
+    const total = Array.isArray(res.steps)
+      ? res.steps.length
+      : (res.summary?.total ?? res.summary?.steps?.length ?? "?");
+    showToast(`Campaign run finished: verified ${verified} / ${total} steps`, "success");
   } catch (e) {
     showToast("Campaign run failed: " + e.message, "error");
   }
@@ -1136,13 +1211,16 @@ function renderTeardown() {
   }
   if (empty) empty.style.display = "none";
 
-  actions.forEach((a) => {
+  actions.forEach((action) => {
     const tr = document.createElement("tr");
+    const status = action.executed
+      ? (action.success ? "Succeeded" : "Failed")
+      : "Pending";
     tr.innerHTML = `
-      <td><code>${esc(a.action || a.name)}</code></td>
-      <td><strong>${esc(a.target || "localhost")}</strong></td>
-      <td>${esc(a.description || "Reversible post-exploitation state")}</td>
-      <td><span class="badge-tag">${esc(a.status || "Registered")}</span></td>
+      <td><code>${esc(action.name || "-")}</code></td>
+      <td><strong>${esc(action.target || "-")}</strong></td>
+      <td>${esc(action.description || "-")}</td>
+      <td><span class="badge-tag">${esc(status)}</span></td>
     `;
     tbody.appendChild(tr);
   });

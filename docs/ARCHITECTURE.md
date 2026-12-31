@@ -140,3 +140,17 @@ The `CredentialLedger` indexes and tracks all discovered credentials during an e
 - Discovered Service Principal Names (SPNs) and delegation relationships.
 
 Subsequent attack nodes in a graph (or follow-up LLM agent steps) dynamically pull credentials from the ledger by name (`requires_cred: "domain_admin_tgt"`).
+
+---
+
+## 7. Replay & Evaluation Harness
+
+`redstrike replay --engage <id> --graph <file> [--phase <spec>] [--json] [--allow-drift]` re-runs a recorded graph through the normal planning, dependency/condition, resume, and verification pipeline without executing live commands (`redstrike/cli/replay.py`). Recordings are written by `redstrike graph run ... --record-replay` to `<engagement>/replay/<node_id>.json` with the argv hash and recorded `CommandResult`. If a node's argv changed since recording, replay fails with `replay drift` unless `--allow-drift` downgrades the node to skipped. Replay mode is evaluation-only and does not write `state.json`, `creds.json`, or `teardown.json` in the engagement directory.
+
+The deterministic offline agent example (`examples/agent/redstrike_agent.py --offline`) pairs with replay as a repeatable eval target; it stops at HITL gates and never bypasses operator approval.
+
+---
+
+## 8. Web Cockpit (`/ui/`)
+
+The pre-built static SPA (`redstrike/ui/dist/`, no Node.js runtime required) is mounted by the API at `/ui/` when `index.html` is present. Tabs cover Attack Graph (Cytoscape DAG with live per-node states and node inspector), Campaign Deck (phase controls, HITL approval modal, recommendations), Credential Vault (masked ledger with audited reveal), C2 Fleet, Live Journal (SSE stream over `GET /campaign/events/{engagement}` using `fetch()` + `ReadableStream` so `X-API-Key` is sent on authenticated remote APIs), Environment/topology, and Teardown. The API applies a strict CSP (`script-src 'self'`), escapes target-derived metadata, and still enforces auth, rate limiting, scope policy, and HITL gates for every UI-backed request.

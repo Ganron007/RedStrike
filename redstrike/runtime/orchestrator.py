@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from redstrike.c2 import get_c2_client
+from redstrike.core.audit import audit_event
 from redstrike.core.env import unmsys
 from redstrike.core.manifest import TOOL_MANIFEST, probe_tool_version
 from redstrike.core.models import C2Backend, C2TaskType, CallKind, CallSpec
@@ -1129,6 +1130,13 @@ class CampaignOrchestrator:
 
             if self._hitl_active() and node.hitl_gate and not self.state.is_approved(node.hitl_gate):
                 # Preview without resolving intent/creds (approval may precede seed).
+                audit_event(
+                    "hitl_blocked",
+                    engagement_id=self.engagement_id,
+                    node_id=node.id,
+                    gate=node.hitl_gate,
+                    dry_run=dry_run,
+                )
                 plan = self.router.plan_step(
                     node_id=node.id,
                     title=node.title,
@@ -1173,6 +1181,13 @@ class CampaignOrchestrator:
                 reason = (
                     f"node {node.id} requires allow_high_risk=true when HITL is disabled "
                     "(CADRE integration); set REDSTRIKE_REQUIRE_HITL=1 to require approval"
+                )
+                audit_event(
+                    "hitl_blocked",
+                    engagement_id=self.engagement_id,
+                    node_id=node.id,
+                    gate=node.hitl_gate,
+                    reason="allow_high_risk required when HITL disabled",
                 )
                 self._push(results,
                     _step(

@@ -257,7 +257,7 @@ def test_bloodhound_and_recommend_api(tmp_path, monkeypatch) -> None:
     rec_missing = client.post("/campaign/recommend", json={"engagement_id": "nope"})
     assert rec_missing.status_code == 404
 
-    CampaignSession("test", ledger_root=tmp_path / "engagements")
+    CampaignSession("test", ledger_root=tmp_path / "engagements").start()
     rec_res = client.post(
         "/campaign/recommend", json={"engagement_id": "test", "objective": "Domain Admins"}
     )

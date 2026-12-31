@@ -127,15 +127,19 @@ def test_windows_tools_dir_and_resolution(monkeypatch) -> None:
     monkeypatch.setattr(transport.shutil, "which", lambda name: r"C:\Windows\ssh.exe")
     assert windows_tools_dir() == "C:\\Tools"
 
+    import base64
+
     wrapped = wrap_argv_for_windows(["Rubeus.exe", "asreproast", "/format:hashcat"])
     remote_command = wrapped[-1]
-    assert "C:\\Tools\\Rubeus.exe" in remote_command
-    assert "asreproast" in remote_command
+    script = base64.b64decode(remote_command.rsplit(" ", 1)[-1]).decode("utf-16-le")
+    assert "C:\\Tools\\Rubeus.exe" in script
+    assert "asreproast" in script
 
     # Non-executables and explicit paths are never prefixed.
     assert "C:\\\\Tools\\\\bash" not in " ".join(wrap_argv_for_windows(["bash", "script.sh"]))
     explicit = wrap_argv_for_windows(["C:\\Other\\Rubeus.exe", "asreproast"])
-    assert "C:\\Tools\\C:\\Other" not in explicit[-1]
+    explicit_script = base64.b64decode(explicit[-1].rsplit(" ", 1)[-1]).decode("utf-16-le")
+    assert "C:\\Tools\\C:\\Other" not in explicit_script
 
 
 def test_windows_tools_dir_unset(monkeypatch) -> None:
@@ -568,13 +572,11 @@ def test_install_retries_externally_managed_pip(monkeypatch, capsys) -> None:
 # Isolation + canonical env names
 # ---------------------------------------------------------------------------
 
-def test_canonical_windows_env_with_windows_alias(monkeypatch) -> None:
+def test_canonical_windows_env_names(monkeypatch) -> None:
     from redstrike.core.env import windows_host, windows_tools_dir, windows_user
 
-    monkeypatch.setenv("REDSTRIKE_WINDOWS_HOST", "legacy.host")
-    assert windows_host() == "legacy.host"  # back-compat alias
     monkeypatch.setenv("REDSTRIKE_WINDOWS_HOST", "canonical.host")
-    assert windows_host() == "canonical.host"  # canonical wins
+    assert windows_host() == "canonical.host"
     monkeypatch.setenv("REDSTRIKE_WINDOWS_TOOLS_DIR", r"C:\Tools")
     assert windows_tools_dir() == r"C:\Tools"
     assert windows_user() == ""

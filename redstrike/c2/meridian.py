@@ -42,6 +42,7 @@ class MeridianClient(BaseC2Client):
         self.endpoint = endpoint
         self.api_key = api_key or os.environ.get("MERIDIAN_API_KEY")
         self.timeout_seconds = timeout_seconds
+        self.last_error: str | None = None
         if command is None:
             # The endpoint doubles as the CLI invocation: a bare name/path
             # ("meridian") or a full command line with spaces, e.g.
@@ -65,21 +66,47 @@ class MeridianClient(BaseC2Client):
                 capture_output=True,
                 timeout=timeout,
             )
-            return completed.returncode, completed.stdout, completed.stderr
         except FileNotFoundError:
             if self.command and "docker" in self.command[0]:
                 msg = b"docker CLI not found on PATH (required to reach the meridian container)."
             else:
                 msg = b"meridian not found on PATH. Point MeridianClient at the C2Stack CLI."
+            self.last_error = msg.decode("utf-8", errors="replace")
             return 1, b"", msg
+        except subprocess.TimeoutExpired as exc:
+            msg = f"meridian CLI timed out after {timeout}s".encode()
+            self.last_error = msg.decode("ascii")
+            return 124, exc.stdout or b"", (exc.stderr or b"") + msg
+        except (OSError, ValueError) as exc:
+            msg = str(exc).encode("utf-8", errors="replace")
+            self.last_error = f"meridian CLI failed: {exc}"
+            return 1, b"", msg
+        if completed.returncode != 0:
+            detail = decode_captured(completed.stderr or completed.stdout).strip()[:300]
+            self.last_error = (
+                f"meridian CLI exited {completed.returncode}: {detail}"
+                if detail
+                else f"meridian CLI exited {completed.returncode}"
+            )
+        else:
+            self.last_error = None
+        return completed.returncode, completed.stdout, completed.stderr
 
     def _cli_json(self, argv: list[str], timeout: int) -> Any | None:
-        rc, out, _err = self._run_cli(argv, timeout)
+        rc, out, err = self._run_cli(argv, timeout)
         if rc != 0:
+            if not self.last_error:
+                detail = decode_captured(err or out).strip()[:300]
+                self.last_error = (
+                    f"meridian CLI exited {rc}: {detail}"
+                    if detail
+                    else f"meridian CLI exited {rc}"
+                )
             return None
         try:
             return json.loads(decode_captured(out))
         except ValueError:
+            self.last_error = "meridian CLI returned invalid JSON"
             return None
 
     # ------------------------------------------------------------- interface
@@ -127,6 +154,10 @@ class MeridianClient(BaseC2Client):
                 timed_out=True,
             )
         if rc != 0:
+            self.last_error = (
+                decode_captured(err or out).strip()[:300]
+                or f"meridian CLI exited {rc}"
+            )
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=rc,
@@ -143,6 +174,7 @@ class MeridianClient(BaseC2Client):
         except ValueError:
             pass
         if isinstance(parsed, dict) and parsed.get("error"):
+            self.last_error = str(parsed["error"])
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=1,
@@ -151,6 +183,7 @@ class MeridianClient(BaseC2Client):
                 duration_seconds=time.monotonic() - started,
             )
         if not task_id:
+            self.last_error = "meridian CLI did not return a queued task id"
             return CommandResult(
                 command=redact_argv(display_cmd),
                 return_code=rc,
@@ -164,6 +197,7 @@ class MeridianClient(BaseC2Client):
             rows = self._cli_json(["results", "--json"], 30)
             for row in rows if isinstance(rows, list) else []:
                 if row.get("task_id") == task_id:
+                    self.last_error = None
                     return CommandResult(
                         command=redact_argv(display_cmd),
                         return_code=int(row.get("exit_code") or 0) if row.get("status") != "error" else 1,
@@ -172,6 +206,7 @@ class MeridianClient(BaseC2Client):
                         duration_seconds=time.monotonic() - started,
                     )
             time.sleep(3)
+        self.last_error = f"task {task_id} did not complete within {timeout_seconds}s (beacon interval)"
         return CommandResult(
             command=redact_argv(display_cmd),
             return_code=124,

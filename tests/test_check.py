@@ -32,7 +32,7 @@ def test_redstrike_check_subcommand(tmp_path: Path, monkeypatch) -> None:
 def test_redstrike_console_subcommand(tmp_path: Path) -> None:
     from redstrike.runtime.session import CampaignSession
 
-    CampaignSession("console-demo", ledger_root=tmp_path)
+    CampaignSession("console-demo", ledger_root=tmp_path).start()
     assert (
         redstrike_main(
             ["console", "--engage", "console-demo", "--ledger-root", str(tmp_path), "--json"]

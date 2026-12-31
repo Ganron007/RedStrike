@@ -447,6 +447,26 @@ def probe_tool_version(
     if exec_prefix:
         found_path: str | None = None
         detected_version: str | None = None
+        if spec.python_module:
+            metadata_cmd = (
+                "from importlib.metadata import version; "
+                f"print(version('{spec.python_module}'))"
+            )
+            try:
+                res = subprocess.run(
+                    [*exec_prefix, "python3", "-c", metadata_cmd],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    shell=False,
+                    check=False,
+                )
+                out = (res.stdout + " " + res.stderr).strip()
+                if res.returncode == 0 and out:
+                    detected_version = out.splitlines()[0].strip()
+                    found_path = f"{exec_prefix[-1]}:python-module:{spec.python_module}"
+            except (subprocess.SubprocessError, OSError, ValueError) as ex:
+                logger.debug("container metadata probe failed for %s: %s", spec.name, ex)
         if spec.version_cmd:
             try:
                 res = subprocess.run(

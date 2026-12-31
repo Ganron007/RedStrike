@@ -1,31 +1,18 @@
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 import uuid
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
+
+from redstrike.c2.base import key_transport_allowed
 
 _DEFAULT_TIMEOUT = 30
 _BUILD_TIMEOUT = 330  # adaptix compiles synchronously server-side (up to 300s)
-
-
-def _key_transport_allowed(endpoint: str) -> bool:
-    """Never send the operator key to a remote cleartext HTTP endpoint."""
-    parsed = urlsplit(endpoint)
-    if parsed.scheme.lower() != "http":
-        return True
-    host = (parsed.hostname or "").casefold()
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
 
 #: Portal backend names as the Flight Control API spells them.
 STACK_BACKENDS = ("meridian", "mythic", "havoc", "adaptix", "sliver")
@@ -85,7 +72,7 @@ class C2StackClient:
         headers: dict[str, str] | None = None,
         timeout: int | None = None,
     ) -> dict[str, Any]:
-        if self.api_key and not _key_transport_allowed(self.endpoint):
+        if self.api_key and not key_transport_allowed(self.endpoint):
             return {"ok": False, "error": "refusing to send C2STACK_API_KEY over off-host HTTP; use HTTPS"}
         all_headers = {"Content-Type": "application/json"} if payload is not None else {}
         if self.api_key:
@@ -114,7 +101,7 @@ class C2StackClient:
         return self._request_json("POST", path, payload, timeout=timeout)
 
     def _get_bytes(self, path: str, timeout: int | None = None) -> tuple[bytes | None, str | None]:
-        if self.api_key and not _key_transport_allowed(self.endpoint):
+        if self.api_key and not key_transport_allowed(self.endpoint):
             return None, "refusing to send C2STACK_API_KEY over off-host HTTP; use HTTPS"
         headers = {"X-API-Key": self.api_key} if self.api_key else {}
         req = Request(self.endpoint + path, headers=headers, method="GET")
@@ -163,7 +150,7 @@ class C2StackClient:
         hostname: str | None = None,
         alive_only: bool = True,
     ) -> dict[str, Any] | None:
-        """Pick a taskable session: newest matching entry from the fleet view."""
+        """Pick a taskable session; ambiguous/multiple matches return None."""
         data = self.sessions(backend=backend)
         candidates = data.get("sessions", []) if isinstance(data, dict) else []
         if alive_only:
@@ -213,7 +200,8 @@ class C2StackClient:
         return self._post_json("/api/ops/task", payload, timeout=wait + 60)
 
     def results(self, backend: str, session_id: str) -> dict[str, Any]:
-        return self._get_json(f"/api/ops/results?backend={backend}&session_id={session_id}")
+        query = urlencode({"backend": backend, "session_id": session_id})
+        return self._get_json(f"/api/ops/results?{query}")
 
     # ------------------------------------------------------- payload builds
     def build_sliver(
@@ -313,12 +301,15 @@ class C2StackClient:
 
     def mythic_build_status(self, payload_uuid: str) -> dict[str, Any]:
         """phase: building | success | error (success adds download_url)."""
-        return self._get_json(f"/api/ops/mythic/build/{payload_uuid}")
+        return self._get_json(f"/api/ops/mythic/build/{quote(str(payload_uuid), safe='')}")
 
     def mythic_download(
         self, payload_uuid: str, dest: str | Path | None = None
     ) -> dict[str, Any]:
-        content, error = self._get_bytes(f"/api/ops/mythic/payload/{payload_uuid}", timeout=_BUILD_TIMEOUT)
+        content, error = self._get_bytes(
+            f"/api/ops/mythic/payload/{quote(str(payload_uuid), safe='')}",
+            timeout=_BUILD_TIMEOUT,
+        )
         if content is None:
             return {"ok": False, "error": error}
         result: dict[str, Any] = {"ok": True, "size": len(content), "payload": content}
@@ -353,10 +344,11 @@ class C2StackClient:
         is rejected with "Missing file in form" server-side)."""
         boundary = "----redstrike" + uuid.uuid4().hex
         crlf = "\r\n"
+        safe_filename = Path(filename).name.replace('"', "") or "upload.bin"
         body = (
             (
                 f"--{boundary}{crlf}Content-Disposition: form-data; "
-                f'name="file"; filename="{filename}"{crlf}'
+                f'name="file"; filename="{safe_filename}"{crlf}'
                 f"Content-Type: application/octet-stream{crlf}{crlf}"
             ).encode()
             + content

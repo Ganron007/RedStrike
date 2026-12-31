@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from redstrike.core.runner import redact_argv
-from redstrike.core.secrets import scrub_output
+from redstrike.core.secrets import mask_secret, scrub_output
 from redstrike.runtime.activity import resolve_activity_log
 from redstrike.runtime.evidence_store import EvidenceStore
 from redstrike.runtime.hitl import EngagementStore
@@ -21,12 +21,7 @@ from redstrike.runtime.ledger import CredentialLedger
 from redstrike.runtime.teardown import load_queue
 
 
-def _mask(value: str | None) -> str | None:
-    if not value:
-        return None
-    if len(value) <= 6:
-        return "***"
-    return f"{value[:4]}…{value[-2:]} ({len(value)} chars)"
+
 
 
 def load_engagement_bundle(
@@ -64,9 +59,9 @@ def load_engagement_bundle(
             entry["nt_hash"] = cred.nt_hash
             entry["token"] = cred.token
         else:
-            entry["password_mask"] = _mask(cred.password)
-            entry["nt_hash_mask"] = _mask(cred.nt_hash)
-            entry["token_mask"] = _mask(cred.token)
+            entry["password_mask"] = mask_secret(cred.password)
+            entry["nt_hash_mask"] = mask_secret(cred.nt_hash)
+            entry["token_mask"] = mask_secret(cred.token)
         credentials.append(entry)
 
     journal_path = resolve_activity_log(engagement_id, ledger_dir=store.dir)

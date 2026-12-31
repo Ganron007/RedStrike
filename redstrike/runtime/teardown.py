@@ -117,9 +117,9 @@ def save_queue(path: Path, queue: TeardownQueue) -> None:
 def load_queue(path: Path) -> TeardownQueue:
     path = Path(path)
     queue = TeardownQueue()
+    if not path.is_file():
+        return queue
     with EngagementFileLock(path.parent):
-        if not path.is_file():
-            return queue
         try:
             payload: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
         except (ValueError, OSError) as exc:
