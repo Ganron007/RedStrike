@@ -16,7 +16,6 @@ from pydantic import BaseModel
 
 from redstrike import __version__
 from redstrike.ad.service import ActiveDirectoryAssessmentService
-from redstrike.core.audit import audit_event
 from redstrike.api.campaign import (
     C2ExecuteAssemblyRequest,
     C2ListSessionsRequest,
@@ -64,6 +63,7 @@ from redstrike.api.campaign import (
     intent_preview,
 )
 from redstrike.api.jobs import ALLOWED_JOB_ACTIONS, Job, JobRequest, JobStore
+from redstrike.core.audit import audit_event
 from redstrike.core.errors import GuardrailViolationError, RateLimitExceededError
 from redstrike.core.models import ADRequest, OperationResponse
 from redstrike.core.policy import (

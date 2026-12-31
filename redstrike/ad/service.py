@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import gettempdir
-
-import re
 
 from redstrike.ad.netexec import NetExecCommandBuilder
 from redstrike.ad.parsers import parse_for_action

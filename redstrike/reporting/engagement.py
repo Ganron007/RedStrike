@@ -21,9 +21,6 @@ from redstrike.runtime.ledger import CredentialLedger
 from redstrike.runtime.teardown import load_queue
 
 
-
-
-
 def load_engagement_bundle(
     engagement_id: str,
     *,
