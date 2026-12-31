@@ -355,6 +355,19 @@ class PortalClient(BaseC2Client):
         deadline = started + timeout_seconds
         while time.monotonic() < deadline:
             data = self._get_json(f"/api/ops/results?{query}")
+            if isinstance(data, dict) and isinstance(data.get("results"), list):
+                raw_results = data["results"]
+                if raw_results and all(isinstance(item, str) for item in raw_results):
+                    texts = [item for item in raw_results if item]
+                    if texts:
+                        self.last_error = None
+                        return CommandResult(
+                            command=redact_argv(display_cmd),
+                            return_code=0,
+                            stdout="\n".join(texts),
+                            stderr="",
+                            duration_seconds=time.monotonic() - started,
+                        )
             for row in self._result_rows(data):
                 row_id = str(row.get("task_id") or row.get("id") or "")
                 if row_id and row_id != task_id:

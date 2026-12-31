@@ -119,9 +119,37 @@ def _cmd_catalogues(args: argparse.Namespace) -> int:
     return _ok(data)
 
 
+def _parse_probe_headers(raw: str | None) -> dict[str, str]:
+    """Parse `--headers` as a JSON object or `Name: value` header lines."""
+    if not raw or not raw.strip():
+        return {}
+    text = raw.strip()
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid --headers JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("--headers JSON must be an object of name/value strings")
+        return {str(name): str(value) for name, value in data.items()}
+    headers: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        name, sep, value = line.partition(":")
+        if not sep or not name.strip():
+            raise ValueError("invalid --headers value; use JSON or 'Name: value'")
+        headers[name.strip()] = value.strip()
+    return headers
+
+
 def _cmd_probe(args: argparse.Namespace) -> int:
     client = _client(args)
-    headers = json.loads(args.headers) if args.headers else {}
+    try:
+        headers = _parse_probe_headers(args.headers)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     data = client.probe_redirector(url_path=args.path, headers=headers, method=args.method)
     _emit(data, args.json, drop=("preview",))
     if not args.json:
@@ -271,7 +299,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     probe = sub.add_parser("probe", help="Probe the redirector (decoy vs backend routing)")
     probe.add_argument("--path", default="/", help="Request URI path (e.g. /gateway/v1/telemetry)")
-    probe.add_argument("--headers", default=None, help='JSON headers, e.g. \'{"X-Request-ID": "cadre-c2"}\'')
+    probe.add_argument(
+        "--headers", default=None,
+        help='Headers as JSON or "Name: value", e.g. "X-Request-ID: cadre-c2"',
+    )
     probe.add_argument("--method", default="GET")
     probe.add_argument("--json", action="store_true")
     probe.set_defaults(func=_cmd_probe)

@@ -239,6 +239,28 @@ def test_stack_task_forwards_custom_task_command_and_params():
     }
 
 
+def test_c2_cli_probe_accepts_json_and_header_line_formats(capsys):
+    from redstrike.cli.c2 import main as c2_main
+
+    calls = []
+
+    def fake_probe(**kwargs):
+        calls.append(kwargs)
+        return {"ok": True, "verdict": "decoy"}
+
+    with patch.object(C2StackClient, "probe_redirector", side_effect=fake_probe):
+        assert c2_main([
+            "probe", "--path", "/gateway/v1/telemetry",
+            "--headers", "X-Request-ID: cadre-c2", "--json",
+        ]) == 0
+        assert c2_main([
+            "probe", "--path", "/", "--headers", '{"X-Test": "v"}', "--json",
+        ]) == 0
+    assert calls[0]["headers"] == {"X-Request-ID": "cadre-c2"}
+    assert calls[1]["headers"] == {"X-Test": "v"}
+    assert "cadre-c2" not in capsys.readouterr().err
+
+
 def test_stack_retrieve_container_file_uses_dynamic_container_name(
     tmp_path: Path, monkeypatch
 ):

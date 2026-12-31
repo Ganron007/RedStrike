@@ -1001,6 +1001,21 @@ def test_portal_mythic_shell_polls_results_by_task_id():
     )
 
 
+def test_portal_mythic_shell_reads_string_output_list():
+    """C2Stack's /api/ops/results returns a list of Mythic response texts."""
+    from redstrike.c2.portal import PortalClient
+
+    client = PortalClient(backend=C2Backend.MYTHIC, endpoint="http://portal:8000")
+    with patch.object(client, "_post_json", return_value={"ok": True, "task_id": "42"}), \
+         patch.object(client, "_get_json", return_value={
+             "ok": True, "results": ["line-one", "line-two"],
+         }):
+        res = client.shell("23", "whoami")
+    assert res.return_code == 0
+    assert res.stdout == "line-one\nline-two"
+    assert res.stderr == ""
+
+
 def test_portal_mythic_shell_timeout():
     from redstrike.c2.portal import PortalClient
 
