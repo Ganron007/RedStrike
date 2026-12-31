@@ -217,6 +217,63 @@ def test_stack_task_and_probe_payloads():
         assert mock_post.call_args[0][0] == "/api/ops/probe"
 
 
+def test_stack_task_forwards_custom_task_command_and_params():
+    client = C2StackClient(endpoint="http://portal:8000")
+    with patch.object(client, "_post_json", return_value={"ok": True}) as mock_post:
+        client.task(
+            "mythic",
+            "23",
+            "",
+            wait=10,
+            task_command="execute_assembly",
+            params={"assembly": "/tmp/Rubeus.exe", "args": ["kerberoast"]},
+        )
+    assert mock_post.call_args[0][0] == "/api/ops/task"
+    assert mock_post.call_args[0][1] == {
+        "session_id": "23",
+        "backend": "mythic",
+        "command": "",
+        "wait": 10,
+        "task_command": "execute_assembly",
+        "params": {"assembly": "/tmp/Rubeus.exe", "args": ["kerberoast"]},
+    }
+
+
+def test_stack_retrieve_container_file_uses_dynamic_container_name(
+    tmp_path: Path, monkeypatch
+):
+    client = C2StackClient(endpoint="http://portal:8000")
+    dest = tmp_path / "implant.exe"
+    dest.write_bytes(b"MZ")
+
+    class Result:
+        returncode = 0
+        stderr = b""
+
+    calls = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        return Result()
+
+    monkeypatch.delenv("SLIVER_CONTAINER", raising=False)
+    monkeypatch.delenv("COMPOSE_PROJECT_NAME", raising=False)
+    with patch("subprocess.run", side_effect=fake_run):
+        result = client.retrieve_container_file("/root/implant.exe", dest)
+        assert result["ok"] is True
+        assert result["size"] == 2
+        monkeypatch.setenv("COMPOSE_PROJECT_NAME", "lab")
+        client.retrieve_container_file("/root/implant.exe", dest)
+        monkeypatch.setenv("SLIVER_CONTAINER", "custom-sliver")
+        client.retrieve_container_file("/root/implant.exe", dest)
+
+    assert calls[0] == [
+        "docker", "cp", "c2stack-sliver-1:/root/implant.exe", str(dest),
+    ]
+    assert calls[1][2] == "lab-sliver-1:/root/implant.exe"
+    assert calls[2][2] == "custom-sliver:/root/implant.exe"
+
+
 def test_stack_transport_error_is_honest():
     client = C2StackClient(endpoint="http://127.0.0.1:9")  # nothing listens here
     data = client.status()

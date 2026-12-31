@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import time
@@ -15,13 +16,18 @@ from redstrike.core.runner import redact_argv
 
 _DEFAULT_TIMEOUT = 30
 _POLL_INTERVAL = 5
+_FAILED_STATUSES = (
+    "error", "failed", "failure", "timeout", "timed_out", "cancelled", "canceled",
+)
 
-# Backends whose operator surface is the C2Stack Flight Control portal. The
-# frameworks with a direct operator protocol (sliver CLI, meridian CLI,
-# mythic REST) keep their dedicated adapters; havoc has no REST API at all
-# (raw WebSocket+TLS operator protocol) and adaptix's REST API lives on the
-# self-signed :4321 endpoint — both are first-class backends of the portal.
-PORTAL_BACKENDS = (C2Backend.HAVOC, C2Backend.ADAPTIX)
+#: Every framework C2Stack exposes through the Flight Control portal.
+PORTAL_BACKENDS = (
+    C2Backend.HAVOC,
+    C2Backend.ADAPTIX,
+    C2Backend.MERIDIAN,
+    C2Backend.MYTHIC,
+    C2Backend.SLIVER,
+)
 
 
 class PortalClient(BaseC2Client):
@@ -41,12 +47,23 @@ class PortalClient(BaseC2Client):
             ``result.output`` / ``result.errors``.
           - adaptix: AxScript (shell/powershell/bof/ls/ps/...). The portal
             only QUEUES the command; results are polled from
-            ``GET /api/ops/adaptix/results?agent_id=<id>`` whose entries carry
-            ``a_task_id`` / ``a_text``.
+            ``GET /api/ops/adaptix/results?agent_id=<id>&task_id=<id>&limit=50``
+            whose entries carry ``a_task_id`` / ``a_text``.
+          - meridian: queued tasks are correlated through
+            ``GET /api/ops/results?backend=meridian&session_id=<id>``.
+          - mythic: task IDs are correlated through
+            ``GET /api/ops/results?backend=mythic&session_id=<task_id>``.
+          - sliver: beacon tasking (``async=true``) is correlated through
+            ``GET /api/ops/sliver/tasks?beacon_id=<id>``; interactive
+            sessions return collected ``result.output`` / ``result.errors``.
+        Result rows are only accepted when they match the exact native task
+        ID returned by the submission; unrelated or stale output is ignored.
       * Havoc in-memory .NET execution is the ``dotnet <path> [args]`` task;
         the assembly path must be readable INSIDE the portal container
         (stage it with ``docker cp <assembly> c2stack-portal-1:/tmp/``) —
         the portal reads the file and ships it base64 (AssemblyInlineExecute).
+        Mythic executes assemblies via a structured ``task_command`` request
+        (``task_command="execute_assembly"`` with ``assembly``/``args``).
       * The portal endpoint is unauthenticated and lab-local by design
         in a keyless local setup. Set ``C2STACK_API_KEY`` when the portal
         requires authentication; requests then carry ``X-API-Key``.
@@ -67,7 +84,7 @@ class PortalClient(BaseC2Client):
         if backend not in PORTAL_BACKENDS:
             raise ValueError(
                 f"PortalClient drives {', '.join(b.value for b in PORTAL_BACKENDS)} "
-                f"only; use the dedicated adapter for {backend.value}"
+                f"only; got {backend.value}"
             )
         self.backend = backend
         self.endpoint = (
@@ -185,7 +202,22 @@ class PortalClient(BaseC2Client):
                 stderr=str(data.get("error") or "portal task failed"),
                 duration_seconds=time.monotonic() - started,
             )
-        result = data.get("result") or {}
+        result = data.get("result")
+        if not isinstance(result, dict):
+            result = {}
+        if self.backend == C2Backend.MERIDIAN:
+            task_id = str(data.get("task_id") or result.get("queued") or "")
+            if task_id:
+                return self._poll_meridian(session_id, task_id, timeout_seconds, display_cmd, started)
+        elif self.backend == C2Backend.MYTHIC:
+            task_id = str(data.get("task_id") or result.get("id") or "")
+            if task_id:
+                return self._poll_mythic(task_id, timeout_seconds, display_cmd, started)
+        elif self.backend == C2Backend.SLIVER:
+            task_id = str(data.get("task_id") or result.get("queued") or "")
+            is_async = data.get("async") is True or result.get("async") is True
+            if is_async and task_id:
+                return self._poll_sliver(session_id, task_id, timeout_seconds, display_cmd, started)
         output = str(result.get("output") or "")
         errors = str(result.get("errors") or "")
         return CommandResult(
@@ -196,6 +228,229 @@ class PortalClient(BaseC2Client):
             duration_seconds=time.monotonic() - started,
         )
 
+    # ------------------------------------------------------------ poll helpers
+    @classmethod
+    def _rows_from(cls, data: Any, *keys: str) -> list[dict[str, Any]]:
+        if isinstance(data, list):
+            return [row for row in data if isinstance(row, dict)]
+        if not isinstance(data, dict):
+            return []
+        for key in keys:
+            rows = data.get(key)
+            if isinstance(rows, list):
+                return [row for row in rows if isinstance(row, dict)]
+        for key in ("result", "row", "task"):
+            row = data.get(key)
+            if isinstance(row, dict):
+                return [row]
+        if any(
+            key in data
+            for key in (
+                "task_id", "id", "status", "state", "completed",
+                "stdout", "stderr", "output", "errors",
+            )
+        ):
+            return [data]
+        return []
+
+    @staticmethod
+    def _result_rows(data: Any) -> list[dict[str, Any]]:
+        return PortalClient._rows_from(data, "results", "tasks", "rows", "items")
+
+    @staticmethod
+    def _text(row: dict[str, Any], *keys: str) -> str:
+        for key in keys:
+            value = row.get(key)
+            if value is None:
+                continue
+            if isinstance(value, list):
+                text = "\n".join(str(item) for item in value if item is not None)
+            elif isinstance(value, dict):
+                text = json.dumps(value)
+            else:
+                text = str(value)
+            if text:
+                return text
+        return ""
+
+    @classmethod
+    def _output_text(cls, row: dict[str, Any], *keys: str) -> str:
+        for key in keys:
+            if row.get(key) not in (None, ""):
+                return cls._text(row, key)
+            encoded = row.get(f"{key}_b64")
+            if encoded:
+                try:
+                    return base64.b64decode(str(encoded)).decode("utf-8", errors="replace")
+                except (ValueError, TypeError):
+                    continue
+        return ""
+
+    @staticmethod
+    def _exit_code(raw: Any, default: int) -> int:
+        if raw is None or raw == "":
+            return default
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _terminal_status(status: str) -> bool:
+        return status in ("complete", "completed", "success", "done") or status in _FAILED_STATUSES
+
+    @staticmethod
+    def _timeout_result(
+        display_cmd: list[str], message: str, started: float
+    ) -> CommandResult:
+        return CommandResult(
+            command=redact_argv(display_cmd),
+            return_code=124,
+            stdout="",
+            stderr=message,
+            duration_seconds=time.monotonic() - started,
+            timed_out=True,
+        )
+
+    def _poll_meridian(
+        self,
+        session_id: str,
+        task_id: str,
+        timeout_seconds: int,
+        display_cmd: list[str],
+        started: float,
+    ) -> CommandResult:
+        query = f"backend=meridian&session_id={quote(str(session_id), safe='')}"
+        deadline = started + timeout_seconds
+        while time.monotonic() < deadline:
+            data = self._get_json(f"/api/ops/results?{query}")
+            for row in self._result_rows(data):
+                if str(row.get("task_id") or "") != task_id:
+                    continue
+                status = str(row.get("status") or "").lower()
+                if status in ("queued", "pending", "running", "in_progress", "started"):
+                    continue
+                rc = 1 if status == "error" else self._exit_code(row.get("exit_code"), 0)
+                self.last_error = None
+                return CommandResult(
+                    command=redact_argv(display_cmd),
+                    return_code=rc,
+                    stdout=self._output_text(row, "stdout"),
+                    stderr=self._output_text(row, "stderr"),
+                    duration_seconds=time.monotonic() - started,
+                )
+            time.sleep(_POLL_INTERVAL)
+        message = f"no meridian result for task {task_id} within {timeout_seconds}s (beacon interval)"
+        self.last_error = message
+        return self._timeout_result(display_cmd, message, started)
+
+    def _poll_mythic(
+        self,
+        task_id: str,
+        timeout_seconds: int,
+        display_cmd: list[str],
+        started: float,
+    ) -> CommandResult:
+        query = f"backend=mythic&session_id={quote(str(task_id), safe='')}"
+        deadline = started + timeout_seconds
+        while time.monotonic() < deadline:
+            data = self._get_json(f"/api/ops/results?{query}")
+            for row in self._result_rows(data):
+                row_id = str(row.get("task_id") or row.get("id") or "")
+                if row_id and row_id != task_id:
+                    continue
+                status = str(row.get("status") or "").lower()
+                completed = (
+                    row.get("completed") is True
+                    or str(row.get("completed")).lower() in ("true", "t")
+                )
+                stdout = self._output_text(row, "stdout", "output", "response", "responses")
+                if not completed and not self._terminal_status(status) and not stdout:
+                    continue
+                stderr = self._output_text(row, "stderr", "error")
+                if row.get("exit_code") not in (None, ""):
+                    rc = self._exit_code(row.get("exit_code"), 0)
+                else:
+                    failed = (
+                        status in _FAILED_STATUSES
+                        or str(row.get("is_error")).lower() in ("true", "t")
+                        or str(row.get("has_error")).lower() in ("true", "t")
+                    )
+                    rc = 1 if failed else 0
+                self.last_error = None
+                return CommandResult(
+                    command=redact_argv(display_cmd),
+                    return_code=rc,
+                    stdout=stdout,
+                    stderr=stderr,
+                    duration_seconds=time.monotonic() - started,
+                )
+            time.sleep(_POLL_INTERVAL)
+        message = f"no mythic result for task {task_id} within {timeout_seconds}s (beacon interval)"
+        self.last_error = message
+        return self._timeout_result(display_cmd, message, started)
+
+    def _poll_sliver(
+        self,
+        session_id: str,
+        task_id: str,
+        timeout_seconds: int,
+        display_cmd: list[str],
+        started: float,
+    ) -> CommandResult:
+        query = f"beacon_id={quote(str(session_id), safe='')}"
+        deadline = started + timeout_seconds
+        while time.monotonic() < deadline:
+            data = self._get_json(f"/api/ops/sliver/tasks?{query}")
+            for row in self._result_rows(data):
+                row_id = str(row.get("task_id") or row.get("id") or "")
+                if row_id != task_id:
+                    continue
+                status = str(row.get("status") or row.get("state") or "").lower()
+                completed = (
+                    row.get("completed") is True
+                    or str(row.get("completed")).lower() in ("true", "t")
+                )
+                failed = (
+                    row.get("failed") is True
+                    or str(row.get("failed")).lower() in ("true", "t")
+                )
+                if status in ("queued", "pending", "running", "in_progress", "started"):
+                    continue
+                stdout = self._output_text(row, "output", "stdout", "response")
+                stderr = self._output_text(row, "errors", "stderr", "error")
+                if not (
+                    self._terminal_status(status)
+                    or completed
+                    or failed
+                    or stdout
+                    or stderr
+                ):
+                    continue
+                if row.get("exit_code") not in (None, ""):
+                    rc = self._exit_code(row.get("exit_code"), 0)
+                else:
+                    rc = 1 if (
+                        failed
+                        or status in _FAILED_STATUSES
+                        or bool(stderr)
+                    ) else 0
+                self.last_error = None
+                return CommandResult(
+                    command=redact_argv(display_cmd),
+                    return_code=rc,
+                    stdout=stdout,
+                    stderr=stderr,
+                    duration_seconds=time.monotonic() - started,
+                )
+            time.sleep(_POLL_INTERVAL)
+        message = (
+            f"no completed sliver task {task_id} for beacon {session_id} "
+            f"within {timeout_seconds}s (beacon interval)"
+        )
+        self.last_error = message
+        return self._timeout_result(display_cmd, message, started)
+
     def _shell_adaptix(
         self,
         session_id: str,
@@ -205,7 +460,6 @@ class PortalClient(BaseC2Client):
         started: float,
     ) -> CommandResult:
         """Adaptix queues AxScript commands; output lands in the task list."""
-        known_ids = self._adaptix_task_ids(session_id)
         data = self._post_json(
             "/api/ops/task",
             {"session_id": session_id, "backend": "adaptix", "command": command},
@@ -236,13 +490,10 @@ class PortalClient(BaseC2Client):
                 stderr="portal did not return an Adaptix task ID; refusing to attribute unrelated task output",
                 duration_seconds=time.monotonic() - started,
             )
-        deadline = started + max(timeout_seconds, 10)
+        deadline = started + timeout_seconds
         while time.monotonic() < deadline:
-            for task in self._adaptix_tasks(session_id):
-                task_id = str(task.get("a_task_id") or "")
-                if not task_id:
-                    continue
-                if task_id != expected_task_id or task_id in known_ids:
+            for task in self._adaptix_tasks(session_id, expected_task_id):
+                if str(task.get("a_task_id") or "") != expected_task_id:
                     continue
                 status = str(task.get("a_status") or "").lower()
                 if status in ("queued", "pending", "running"):
@@ -252,6 +503,7 @@ class PortalClient(BaseC2Client):
                 out = str(task.get("a_text") or task.get("a_message") or "")
                 err = str(task.get("a_error") or "")
                 rc = 1 if (err or status in ("failed", "error")) else 0
+                self.last_error = None
                 return CommandResult(
                     command=redact_argv(display_cmd),
                     return_code=rc,
@@ -260,29 +512,21 @@ class PortalClient(BaseC2Client):
                     duration_seconds=time.monotonic() - started,
                 )
             time.sleep(_POLL_INTERVAL)
-        return CommandResult(
-            command=redact_argv(display_cmd),
-            return_code=124,
-            stdout="",
-            stderr=f"no completed adaptix task for {session_id} within {timeout_seconds}s (beacon interval)",
-            duration_seconds=time.monotonic() - started,
-            timed_out=True,
-        )
+        message = f"no completed adaptix task for {session_id} within {timeout_seconds}s (beacon interval)"
+        self.last_error = message
+        return self._timeout_result(display_cmd, message, started)
 
-    def _adaptix_tasks(self, agent_id: str) -> list[dict[str, Any]]:
-        data = self._get_json(
-            f"/api/ops/adaptix/results?agent_id={quote(str(agent_id), safe='')}&limit=25"
-        )
-        tasks = data.get("tasks") if isinstance(data, dict) else None
-        return tasks if isinstance(tasks, list) else []
-
-    def _adaptix_task_ids(self, agent_id: str) -> set[str]:
-        ids: set[str] = set()
-        for task in self._adaptix_tasks(agent_id):
-            tid = str(task.get("a_task_id") or "")
-            if tid:
-                ids.add(tid)
-        return ids
+    def _adaptix_tasks(
+        self, agent_id: str, task_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        params = [f"agent_id={quote(str(agent_id), safe='')}"]
+        if task_id:
+            params.append(f"task_id={quote(str(task_id), safe='')}")
+        params.append("limit=50")
+        data = self._get_json(f"/api/ops/adaptix/results?{'&'.join(params)}")
+        if isinstance(data, dict) and isinstance(data.get("tasks"), list):
+            return [task for task in data["tasks"] if isinstance(task, dict)]
+        return self._rows_from(data, "tasks", "results", "rows")
 
     def execute_assembly(
         self,
@@ -307,6 +551,30 @@ class PortalClient(BaseC2Client):
                 ),
                 duration_seconds=0.0,
             )
+        if self.backend == C2Backend.MERIDIAN:
+            return CommandResult(
+                command=redact_argv(display_cmd),
+                return_code=2,
+                stdout="",
+                stderr=(
+                    "meridian backend has no execute-assembly module through the "
+                    "portal (built-in modules are exec/download/upload/sleep/exit). "
+                    "Use builtin/exec or a different backend."
+                ),
+                duration_seconds=0.0,
+            )
+        if self.backend == C2Backend.SLIVER:
+            return CommandResult(
+                command=redact_argv(display_cmd),
+                return_code=2,
+                stdout="",
+                stderr=(
+                    "sliver portal tasking has no execute-assembly command through "
+                    "the portal; use the dedicated SliverClient adapter or a "
+                    "different backend."
+                ),
+                duration_seconds=0.0,
+            )
         if not assembly:
             return CommandResult(
                 command=redact_argv(display_cmd),
@@ -315,6 +583,50 @@ class PortalClient(BaseC2Client):
                 stderr="no assembly path provided",
                 duration_seconds=0.0,
             )
+        if self.backend == C2Backend.MYTHIC:
+            started = time.monotonic()
+            wait = min(timeout_seconds, max(self.wait_seconds, 5))
+            payload = {
+                "session_id": session_id,
+                "backend": "mythic",
+                "command": "execute_assembly",
+                "task_command": "execute_assembly",
+                "params": {"assembly": assembly, "args": list(args or [])},
+                "wait": wait,
+            }
+            data = self._post_json("/api/ops/task", payload, timeout=wait + 60)
+            if not isinstance(data, dict):
+                return CommandResult(
+                    command=redact_argv(display_cmd),
+                    return_code=1,
+                    stdout="",
+                    stderr="portal /api/ops/task returned no JSON",
+                    duration_seconds=time.monotonic() - started,
+                )
+            if data.get("ok") is False or data.get("error"):
+                return CommandResult(
+                    command=redact_argv(display_cmd),
+                    return_code=1,
+                    stdout="",
+                    stderr=str(data.get("error") or "portal task failed"),
+                    duration_seconds=time.monotonic() - started,
+                )
+            result = data.get("result")
+            if not isinstance(result, dict):
+                result = {}
+            task_id = str(data.get("task_id") or result.get("id") or "")
+            if not task_id:
+                return CommandResult(
+                    command=redact_argv(display_cmd),
+                    return_code=2,
+                    stdout="",
+                    stderr=(
+                        "portal did not return a Mythic task ID; refusing to "
+                        "attribute unrelated task output"
+                    ),
+                    duration_seconds=time.monotonic() - started,
+                )
+            return self._poll_mythic(task_id, timeout_seconds, display_cmd, started)
         cmdline = " ".join(["dotnet", assembly] + (args or []))
         return self.shell(session_id, cmdline, timeout_seconds)
 

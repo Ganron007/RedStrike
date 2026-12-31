@@ -185,6 +185,8 @@ class C2StackClient:
         wait: int = 25,
         callback_id: int | None = None,
         upload_data_b64: str | None = None,
+        task_command: str | None = None,
+        params: Any = None,
     ) -> dict[str, Any]:
         """Framework-native tasking through one unified route (any backend)."""
         payload: dict[str, Any] = {
@@ -197,6 +199,10 @@ class C2StackClient:
             payload["callback_id"] = callback_id
         if upload_data_b64 is not None:
             payload["upload_data_b64"] = upload_data_b64
+        if task_command is not None:
+            payload["task_command"] = task_command
+        if params is not None:
+            payload["params"] = params
         return self._post_json("/api/ops/task", payload, timeout=wait + 60)
 
     def results(self, backend: str, session_id: str) -> dict[str, Any]:
@@ -225,7 +231,10 @@ class C2StackClient:
         import subprocess
 
         dest_path = Path(dest)
-        cmd = ["docker", "cp", f"c2stack-sliver-1:{container_path}", str(dest_path)]
+        container = os.environ.get("SLIVER_CONTAINER") or (
+            f"{os.environ.get('COMPOSE_PROJECT_NAME', 'c2stack')}-sliver-1"
+        )
+        cmd = ["docker", "cp", f"{container}:{container_path}", str(dest_path)]
         try:
             done = subprocess.run(cmd, capture_output=True, timeout=300, check=False)
         except (FileNotFoundError, subprocess.TimeoutExpired) as exc:

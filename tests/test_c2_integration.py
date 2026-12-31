@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 from unittest.mock import patch
@@ -629,14 +630,20 @@ def test_portal_factory_dispatch():
     assert adaptix.endpoint == "http://portal.lab:8000"
 
 
-def test_portal_rejects_non_portal_backends():
-    """PortalClient only drives the frameworks without direct operator APIs."""
-    from redstrike.c2.portal import PortalClient
+def test_portal_supports_all_five_backends():
+    """PortalClient can task every framework exposed by the portal."""
+    from redstrike.c2.portal import PORTAL_BACKENDS, PortalClient
 
-    with pytest.raises(ValueError):
-        PortalClient(backend=C2Backend.SLIVER)
-    with pytest.raises(ValueError):
-        PortalClient(backend=C2Backend.MYTHIC)
+    assert set(PORTAL_BACKENDS) == {
+        C2Backend.HAVOC,
+        C2Backend.ADAPTIX,
+        C2Backend.MERIDIAN,
+        C2Backend.MYTHIC,
+        C2Backend.SLIVER,
+    }
+    for backend in PORTAL_BACKENDS:
+        client = PortalClient(backend=backend, endpoint="http://portal:8000")
+        assert client.backend == backend
 
 
 def _portal_sessions_payload() -> dict:
@@ -757,63 +764,345 @@ def test_portal_havoc_execute_assembly_uses_dotnet():
         assert mock_post.call_args[0][1]["command"] == "dotnet /tmp/Rubeus.exe kerberoast"
 
 
-def test_portal_adaptix_execute_assembly_rejected():
-    """Adaptix AxScript has no assembly loader -> honest rejection."""
+def test_portal_mythic_execute_assembly_dispatches_structured_task():
+    """Mythic portal assembly execution uses task_command + structured params."""
     from redstrike.c2.portal import PortalClient
 
-    client = PortalClient(backend=C2Backend.ADAPTIX, endpoint="http://portal:8000")
-    res = client.execute_assembly("52804c91", "Rubeus.exe")
+    client = PortalClient(backend=C2Backend.MYTHIC, endpoint="http://portal:8000")
+    rows = {
+        "ok": True,
+        "results": [{
+            "task_id": "99", "completed": True, "status": "success",
+            "stdout": "assembly-ok", "stderr": "",
+        }],
+    }
+    with patch.object(client, "_post_json", return_value={"ok": True, "task_id": "99"}) as mock_post, \
+         patch.object(client, "_get_json", return_value=rows) as mock_get:
+        res = client.execute_assembly("23", "/tmp/Rubeus.exe", args=["kerberoast"])
+    assert res.return_code == 0
+    assert res.stdout == "assembly-ok"
+    assert mock_post.call_args[0][0] == "/api/ops/task"
+    payload = mock_post.call_args[0][1]
+    assert payload["session_id"] == "23"
+    assert payload["backend"] == "mythic"
+    assert payload["task_command"] == "execute_assembly"
+    assert payload["params"] == {
+        "assembly": "/tmp/Rubeus.exe", "args": ["kerberoast"],
+    }
+    assert mock_get.call_args[0][0] == (
+        "/api/ops/results?backend=mythic&session_id=99"
+    )
+
+
+def test_portal_mythic_execute_assembly_requires_task_id():
+    from redstrike.c2.portal import PortalClient
+
+    client = PortalClient(backend=C2Backend.MYTHIC, endpoint="http://portal:8000")
+    with patch.object(client, "_post_json", return_value={"ok": True}), \
+         patch.object(client, "_get_json") as mock_get:
+        res = client.execute_assembly("23", "/tmp/Rubeus.exe")
     assert res.return_code == 2
-    assert "bof" in res.stderr
+    assert "did not return a Mythic task ID" in res.stderr
+    mock_get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("backend", "phrase"),
+    [
+        (C2Backend.ADAPTIX, "bof"),
+        (C2Backend.MERIDIAN, "execute-assembly"),
+        (C2Backend.SLIVER, "SliverClient"),
+    ],
+)
+def test_portal_unsupported_execute_assembly_rejected(backend, phrase):
+    """Backends without portal assembly tasking reject rc=2 without tasking."""
+    from redstrike.c2.portal import PortalClient
+
+    client = PortalClient(backend=backend, endpoint="http://portal:8000")
+    with patch.object(client, "_post_json") as mock_post:
+        res = client.execute_assembly("52804c91", "Rubeus.exe", args=["kerberoast"])
+    assert res.return_code == 2
+    assert phrase in res.stderr
+    mock_post.assert_not_called()
 
 
 def test_portal_adaptix_shell_polls_completed_tasks():
-    """Adaptix queues via /api/ops/task then polls the completed task list."""
+    """Adaptix queues via /api/ops/task then polls strictly by returned task ID."""
     from redstrike.c2.portal import PortalClient
 
     client = PortalClient(backend=C2Backend.ADAPTIX, endpoint="http://portal:8000")
-    with patch.object(client, "_adaptix_task_ids", return_value={"old1"}), \
-         patch.object(client, "_post_json", return_value={"ok": True, "task_id": "new9"}) as mock_post, \
-         patch.object(client, "_adaptix_tasks", return_value=[
-             {"a_task_id": "old1", "a_text": "stale output"},
+    with patch.object(client, "_post_json", return_value={"ok": True, "task_id": "new9"}) as mock_post, \
+         patch.object(client, "_get_json", return_value={"tasks": [
+             {"a_task_id": "old1", "a_completed": True, "a_text": "stale output"},
              {"a_task_id": "new9", "a_completed": True, "a_text": "NT AUTHORITY\\SYSTEM"},
-         ]), \
-         patch("redstrike.c2.portal.time.sleep"):
+         ]}) as mock_get:
         res = client.shell("52804c91", "shell whoami")
-        assert res.return_code == 0
-        assert "NT AUTHORITY\\SYSTEM" in res.stdout
-        assert mock_post.call_args[0][1] == {
-            "session_id": "52804c91",
-            "backend": "adaptix",
-            "command": "shell whoami",
-        }
+    assert res.return_code == 0
+    assert "NT AUTHORITY\\SYSTEM" in res.stdout
+    assert mock_post.call_args[0][1] == {
+        "session_id": "52804c91",
+        "backend": "adaptix",
+        "command": "shell whoami",
+    }
+    assert mock_get.call_args[0][0] == (
+        "/api/ops/adaptix/results?agent_id=52804c91&task_id=new9&limit=50"
+    )
 
 
 def test_portal_adaptix_refuses_missing_task_correlation_id():
     from redstrike.c2.portal import PortalClient
 
     client = PortalClient(backend=C2Backend.ADAPTIX, endpoint="http://portal:8000")
-    with patch.object(client, "_adaptix_task_ids", return_value={"old1"}), \
-         patch.object(client, "_post_json", return_value={"ok": True}), \
-         patch.object(client, "_adaptix_tasks") as poll:
+    with patch.object(client, "_post_json", return_value={"ok": True}), \
+         patch.object(client, "_get_json") as poll:
         res = client.shell("52804c91", "shell whoami")
-        assert res.return_code == 2
-        assert "did not return an Adaptix task ID" in res.stderr
-        poll.assert_not_called()
+    assert res.return_code == 2
+    assert "did not return an Adaptix task ID" in res.stderr
+    poll.assert_not_called()
+
+
+def test_portal_adaptix_ignores_unrelated_task_output():
+    """Another task's completed output must never satisfy the requested task."""
+    from redstrike.c2.portal import PortalClient
+
+    client = PortalClient(backend=C2Backend.ADAPTIX, endpoint="http://portal:8000")
+    with patch.object(client, "_post_json", return_value={"ok": True, "task_id": "wanted"}), \
+         patch.object(client, "_get_json", return_value={"tasks": [
+             {"a_task_id": "other", "a_completed": True, "a_text": "someone else"},
+         ]}) as mock_get, \
+         patch("redstrike.c2.portal.time.sleep"), \
+         patch(
+             "redstrike.c2.portal.time.monotonic",
+             side_effect=[0.0, 0.0, 100.0, 100.0],
+         ):
+        res = client.shell("52804c91", "shell whoami", timeout_seconds=1)
+    assert res.return_code == 124
+    assert res.timed_out is True
+    assert res.stdout == ""
+    assert mock_get.call_args[0][0] == (
+        "/api/ops/adaptix/results?agent_id=52804c91&task_id=wanted&limit=50"
+    )
 
 
 def test_portal_adaptix_shell_timeout():
-    """No new completed adaptix task within the window -> timed_out result."""
+    """No completed adaptix task within the window -> timed_out result."""
     from redstrike.c2.portal import PortalClient
 
     client = PortalClient(backend=C2Backend.ADAPTIX, endpoint="http://portal:8000", timeout_seconds=60)
-    with patch.object(client, "_adaptix_task_ids", return_value=set()), \
-         patch.object(client, "_post_json", return_value={"ok": True, "task_id": "new-timeout"}), \
-         patch.object(client, "_adaptix_tasks", return_value=[]), \
-         patch("redstrike.c2.portal.time.sleep"):
+    with patch.object(client, "_post_json", return_value={"ok": True, "task_id": "new-timeout"}), \
+         patch.object(client, "_get_json", return_value={"tasks": []}), \
+         patch("redstrike.c2.portal.time.sleep"), \
+         patch(
+             "redstrike.c2.portal.time.monotonic",
+             side_effect=[0.0, 0.0, 100.0, 100.0],
+         ):
         res = client.shell("52804c91", "shell whoami", timeout_seconds=1)
-        assert res.return_code == 124
-        assert res.timed_out is True
+    assert res.return_code == 124
+    assert res.timed_out is True
+
+
+def test_portal_meridian_shell_polls_matching_result():
+    """Meridian queued task IDs correlate against /api/ops/results rows."""
+    from redstrike.c2.portal import PortalClient
+
+    client = PortalClient(backend=C2Backend.MERIDIAN, endpoint="http://portal:8000")
+    post_response = {"ok": True, "result": {"queued": "task-abc", "session_id": "sess-1"}}
+    rows = {
+        "ok": True,
+        "results": [
+            {"task_id": "other", "status": "done", "exit_code": 0, "stdout": "stale"},
+            {
+                "task_id": "task-abc", "status": "done", "exit_code": 0,
+                "stdout": "meridian-ok", "stderr": "",
+            },
+        ],
+    }
+    with patch.object(client, "_post_json", return_value=post_response) as mock_post, \
+         patch.object(client, "_get_json", return_value=rows) as mock_get:
+        res = client.shell("sess-1", "whoami")
+    assert res.return_code == 0
+    assert res.stdout == "meridian-ok"
+    assert res.stderr == ""
+    assert mock_post.call_args[0][1] == {
+        "session_id": "sess-1",
+        "backend": "meridian",
+        "command": "whoami",
+        "wait": 25,
+    }
+    assert mock_get.call_args[0][0] == (
+        "/api/ops/results?backend=meridian&session_id=sess-1"
+    )
+
+
+def test_portal_meridian_error_status_returns_one():
+    from redstrike.c2.portal import PortalClient
+
+    client = PortalClient(backend=C2Backend.MERIDIAN, endpoint="http://portal:8000")
+    rows = {
+        "ok": True,
+        "results": [{
+            "task_id": "task-err", "status": "error", "exit_code": 0,
+            "stdout": "partial", "stderr": "command failed",
+        }],
+    }
+    with patch.object(client, "_post_json", return_value={"ok": True, "task_id": "task-err"}), \
+         patch.object(client, "_get_json", return_value=rows):
+        res = client.shell("sess-1", "whoami")
+    assert res.return_code == 1
+    assert res.stdout == "partial"
+    assert res.stderr == "command failed"
+
+
+def test_portal_meridian_shell_timeout():
+    from redstrike.c2.portal import PortalClient
+
+    client = PortalClient(backend=C2Backend.MERIDIAN, endpoint="http://portal:8000")
+    with patch.object(client, "_post_json", return_value={"ok": True, "task_id": "task-slow"}), \
+         patch.object(client, "_get_json", return_value={"ok": True, "results": []}), \
+         patch("redstrike.c2.portal.time.sleep"), \
+         patch(
+             "redstrike.c2.portal.time.monotonic",
+             side_effect=[0.0, 0.0, 100.0, 100.0],
+         ):
+        res = client.shell("sess-1", "whoami", timeout_seconds=1)
+    assert res.return_code == 124
+    assert res.timed_out is True
+
+
+def test_portal_mythic_shell_polls_results_by_task_id():
+    """Mythic result polling waits for completion/output on the exact task."""
+    from redstrike.c2.portal import PortalClient
+
+    client = PortalClient(backend=C2Backend.MYTHIC, endpoint="http://portal:8000")
+    responses = [
+        {"results": [
+            {"task_id": "41", "completed": True, "stdout": "stale"},
+            {"task_id": "42", "status": "running", "completed": False},
+        ]},
+        {"results": [{
+            "task_id": "42", "status": "success", "completed": True,
+            "stdout": "mythic-ok", "stderr": "",
+        }]},
+    ]
+    with patch.object(client, "_post_json", return_value={"ok": True, "result": {"id": 42}}) as mock_post, \
+         patch.object(client, "_get_json", side_effect=responses) as mock_get, \
+         patch("redstrike.c2.portal.time.sleep"):
+        res = client.shell("23", "whoami")
+    assert res.return_code == 0
+    assert res.stdout == "mythic-ok"
+    assert mock_post.call_args[0][1] == {
+        "session_id": "23",
+        "backend": "mythic",
+        "command": "whoami",
+        "wait": 25,
+    }
+    assert mock_get.call_args_list[0][0][0] == (
+        "/api/ops/results?backend=mythic&session_id=42"
+    )
+
+
+def test_portal_mythic_shell_timeout():
+    from redstrike.c2.portal import PortalClient
+
+    client = PortalClient(backend=C2Backend.MYTHIC, endpoint="http://portal:8000")
+    with patch.object(client, "_post_json", return_value={"ok": True, "task_id": "42"}), \
+         patch.object(client, "_get_json", return_value={"ok": True, "results": []}), \
+         patch("redstrike.c2.portal.time.sleep"), \
+         patch(
+             "redstrike.c2.portal.time.monotonic",
+             side_effect=[0.0, 0.0, 100.0, 100.0],
+         ):
+        res = client.shell("23", "whoami", timeout_seconds=1)
+    assert res.return_code == 124
+    assert res.timed_out is True
+
+
+def test_portal_sliver_beacon_async_polls_task():
+    """Sliver beacon tasking correlates the async task via beacon_id."""
+    from redstrike.c2.portal import PortalClient
+
+    client = PortalClient(backend=C2Backend.SLIVER, endpoint="http://portal:8000")
+    tasks = {
+        "ok": True,
+        "tasks": [
+            {"task_id": "other", "status": "completed", "output": "stale"},
+            {
+                "task_id": "slv-1", "status": "completed",
+                "output": "sliver-ok", "errors": "",
+            },
+        ],
+    }
+    with patch.object(
+        client, "_post_json",
+        return_value={"ok": True, "async": True, "task_id": "slv-1"},
+    ) as mock_post, \
+         patch.object(client, "_get_json", return_value=tasks) as mock_get:
+        res = client.shell("beacon-1", "whoami")
+    assert res.return_code == 0
+    assert res.stdout == "sliver-ok"
+    assert mock_post.call_args[0][1] == {
+        "session_id": "beacon-1",
+        "backend": "sliver",
+        "command": "whoami",
+        "wait": 25,
+    }
+    assert mock_get.call_args[0][0] == (
+        "/api/ops/sliver/tasks?beacon_id=beacon-1"
+    )
+
+
+def test_portal_sliver_async_failed_task_returns_error():
+    from redstrike.c2.portal import PortalClient
+
+    client = PortalClient(backend=C2Backend.SLIVER, endpoint="http://portal:8000")
+    tasks = {
+        "ok": True,
+        "tasks": [{
+            "id": "slv-2", "status": "failed",
+            "output": "", "errors": "agent error",
+        }],
+    }
+    with patch.object(
+        client, "_post_json",
+        return_value={"ok": True, "result": {"async": True, "queued": "slv-2"}},
+    ), \
+         patch.object(client, "_get_json", return_value=tasks):
+        res = client.shell("beacon-1", "whoami")
+    assert res.return_code == 1
+    assert res.stderr == "agent error"
+
+
+def test_portal_sliver_interactive_session_stays_synchronous():
+    from redstrike.c2.portal import PortalClient
+
+    client = PortalClient(backend=C2Backend.SLIVER, endpoint="http://portal:8000")
+    post_response = {"ok": True, "result": {"output": "interactive-ok", "errors": ""}}
+    with patch.object(client, "_post_json", return_value=post_response) as mock_post, \
+         patch.object(client, "_get_json") as mock_get:
+        res = client.shell("interactive-1", "whoami")
+    assert res.return_code == 0
+    assert res.stdout == "interactive-ok"
+    assert mock_post.called
+    mock_get.assert_not_called()
+
+
+def test_portal_sliver_shell_timeout():
+    from redstrike.c2.portal import PortalClient
+
+    client = PortalClient(backend=C2Backend.SLIVER, endpoint="http://portal:8000")
+    with patch.object(
+        client, "_post_json",
+        return_value={"ok": True, "async": True, "task_id": "slv-slow"},
+    ), \
+         patch.object(client, "_get_json", return_value={"ok": True, "tasks": []}), \
+         patch("redstrike.c2.portal.time.sleep"), \
+         patch(
+             "redstrike.c2.portal.time.monotonic",
+             side_effect=[0.0, 0.0, 100.0, 100.0],
+         ):
+        res = client.shell("beacon-1", "whoami", timeout_seconds=1)
+    assert res.return_code == 124
+    assert res.timed_out is True
 
 
 def test_portal_client_api_key_uses_https_only(monkeypatch):
@@ -932,3 +1221,31 @@ def test_mythic_execute_assembly_requires_assembly():
     res = client.execute_assembly("1", "Z:\\does\\not\\exist.exe")
     assert res.return_code == 2
     assert "cannot read assembly" in res.stderr
+
+
+@pytest.mark.parametrize("separator", ["\n", "\\n"])
+def test_mythic_poll_task_decodes_base64_response_chunks(separator):
+    """BUG-09: multi-chunk bytea responses decode from base64 lines."""
+    from redstrike.c2.mythic import MythicClient
+
+    client = MythicClient(endpoint="http://127.0.0.1:7443", api_key="fake")
+    chunks = [b"first-chunk", b"second-chunk"]
+    responses = separator.join(
+        base64.b64encode(chunk).decode("ascii") for chunk in chunks
+    )
+    psql_rows = [{
+        "status": "success",
+        "completed": "true",
+        "stdout": "",
+        "stderr": "",
+        "responses": responses,
+        "has_error": "false",
+    }]
+    with patch.object(client, "_psql", return_value=psql_rows) as mock_psql:
+        res = client._poll_task(42, 30)
+    query = mock_psql.call_args[0][0]
+    assert "string_agg(encode(r.response, 'base64')" in query
+    assert "array_agg" not in query
+    assert res.return_code == 0
+    assert res.stdout == "first-chunk\nsecond-chunk"
+    assert res.stderr == ""

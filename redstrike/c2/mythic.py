@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import os
 import time
@@ -320,7 +322,7 @@ class MythicClient(BaseC2Client):
         while time.monotonic() < deadline:
             rows = self._psql(
                 f"SELECT t.status, t.completed, t.stdout, t.stderr, "
-                f"array_agg(r.response ORDER BY r.sequence_number) as responses, "
+                f"string_agg(encode(r.response, 'base64'), E'\\\\n' ORDER BY r.sequence_number) as responses, "
                 f"bool_or(r.is_error) as has_error "
                 f"FROM task t LEFT JOIN response r ON r.task_id = t.id "
                 f"WHERE t.id = {task_id} GROUP BY t.id;"
@@ -332,19 +334,23 @@ class MythicClient(BaseC2Client):
                 if completed or status in ("success", "completed", "error"):
                     stdout = ""
                     stderr = str(row.get("stderr") or "")
-                    raw_responses = row.get("responses")
-                    if raw_responses and raw_responses != "{NULL}" and raw_responses != "{}":
-                        parts = raw_responses.strip("{}").split(",")
+                    raw_responses = str(row.get("responses") or "")
+                    if raw_responses and raw_responses not in ("NULL", "\\N"):
+                        # The SQL aggregate joins base64 chunks with a literal
+                        # "\\n" (keeps psql's unaligned tab output on one line);
+                        # accept actual newlines too for fixture compatibility.
+                        normalized = raw_responses.replace("\\n", "\n")
                         decoded: list[str] = []
-                        for part in parts:
+                        for part in normalized.splitlines():
                             part = part.strip()
-                            if part and part != "NULL":
-                                try:
-                                    decoded.append(
-                                        bytes.fromhex(part.lstrip("\\x")).decode("utf-8", errors="replace")
-                                    )
-                                except (ValueError, UnicodeDecodeError):
-                                    pass
+                            if not part or part == "NULL":
+                                continue
+                            try:
+                                decoded.append(
+                                    base64.b64decode(part).decode("utf-8", errors="replace")
+                                )
+                            except (ValueError, binascii.Error):
+                                pass
                         if decoded:
                             stdout = "\n".join(decoded)
                     if not stdout:
