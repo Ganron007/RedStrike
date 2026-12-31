@@ -203,11 +203,16 @@ Note: Adaptix/Demon builds are compiled server-side inside the C2Stack container
 ```bash
 redstrike report --engage default                      # markdown deliverable (masked secrets)
 redstrike report --engage default --format json --out report.json
-redstrike report --engage default --include-secrets    # raw passwords/hashes (operator choice)
+redstrike report --engage default --format html --out report.html       # self-contained escaped HTML
+redstrike report --engage default --diff prev-engage --format md        # normalized secret-free regression diff
+redstrike report --engage default --format detections --out detections.json  # Sigma/KQL/SPL baseline export
+redstrike report --engage default --include-secrets    # raw passwords/hashes (operator choice; incompatible with --diff)
 redstrike campaign teardown --engage default           # list pending cleanup actions
 redstrike campaign teardown --engage default --scope scope.yaml --execute # run them (nodes declare teardown: in the graph)
 redstrike console --engage default                     # read-only live dashboard (--watch to follow; --ledger-root overrides storage root)
 ```
+
+Report output formats are `md`, `json`, `html`, and `detections`. `--diff <prev_engage_or_report.json>` compares normalized, secret-free bundle fields against a previous engagement (same `--ledger-root`) or an exported report JSON file; it is rejected with `--include-secrets` and `--format detections`. `--format detections` exports deterministic baseline Sigma/KQL/SPL rules from the curated `OpsecProfile` catalog (`redstrike/core/opsec.py` + `redstrike/reporting/detections.py`); unmapped techniques/intents are reported explicitly and rules are baseline templates, not live-tuned detections.
 
 `redstrike campaign`, `report`, `replay`, and `console` accept `--ledger-root <dir>` to override the default `REDSTRIKE_HOME` / `~/.redstrike/engagements` location. Tools are provided, not vendored: `redstrike check` prints per-tool install recipes and probes versions (locally, inside a container, or on the Windows beachhead), `REDSTRIKE_LINUX_CONTAINER=c2stack-kali` runs Linux tooling via `docker exec` in C2Stack's Kali workstation, `REDSTRIKE_WINDOWS_TOOLS_DIR` lets Windows intents resolve bare tool names on the target, and `redstrike stage --tool <name> --download` fetches **sha256-pinned** upstream releases (SharpHound/mimikatz/SharpSCCM) onto the beachhead (Rubeus upstream is source-only — `--file` with recorded hash). See `docs/SETUP.md` → *Tool provisioning*.
 
