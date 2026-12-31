@@ -29,13 +29,18 @@ RedStrike is a modular, policy-gated Active Directory, ADCS, and Hybrid Identity
   - `generic-adcs-audit.yaml`: ESC1–ESC15 template auditing, vulnerable certificate request, and PKINIT NT hash recovery.
   - `generic-privilege-escalation.yaml`: Multi-hop attack chain from initial discovery to Shadow Credentials, ESC4 template ACL takeover, and DRS DCSync.
   - `generic-rbcd-coercion.yaml`: Modern lateral movement chaining MS-RPRN coercion, LDAPS NTLM relaying, Rubeus S4U RBCD ticket impersonation, and SMB execution.
+  - `generic-entra-recon.yaml`: Entra ID / hybrid identity recon (AzureHound/Roadrecon collection, Graph queries, gated cloud-takeover flow).
 
 ### 1B. Agent-Directed LLM Mode (FastMCP / REST API)
 - **Interface:** FastMCP protocol (`redstrike-mcp`) and REST API (`redstrike-api`).
-- **Capabilities Exposed to AI Models:**
-  - `bloodhound_query`: Compatibility stub that returns HTTP 501; no BloodHound/Neo4j connector ships with RedStrike.
-  - `recommend_next_steps`: Heuristic graph-based suggestions for reachable Active Directory privilege paths.
-  - `execute_intent`: Atomic execution of typed tool intents (`certipy.find`, `rubeus.s4u`, `coerce.spoolsample`, `impacket.secretsdump`, `kerbrute.spray`, `bloodyad.get_object`).
+- **Capabilities Exposed to AI Models (37 MCP tools; 95 registered intents):**
+  - **AD enumeration (10):** `enumerate_domain_users`, `enumerate_domain_groups`, `enumerate_domain_computers`, `enumerate_password_policy`, `enumerate_shares`, `find_asrep_roastable_accounts`, `find_kerberoastable_accounts`, `find_delegation_paths`, `find_admin_count_accounts`, `enumerate_adcs`.
+  - **Campaign lifecycle & state (10):** `campaign_start`, `campaign_approve`, `campaign_run_phase`, `campaign_status`, `campaign_stream`, `campaign_teardown`, `campaign_graph`, `campaign_graphs`, `campaign_credential_reveal`, `recommend_next_steps`.
+  - **Typed intents & compatibility (3):** `build_intent`, `execute_intent`, and `bloodhound_query` (HTTP 501 compatibility stub; no BloodHound/Neo4j connector ships).
+  - **Direct C2 adapters (4):** `c2_list_sessions`, `c2_execute_assembly`, `c2_shell`, `c2_psexec`.
+  - **C2Stack Flight Control (8):** `c2_stack_status`, `c2_stack_sessions`, `c2_stack_task`, `c2_stack_capabilities`, `c2_stack_catalogues`, `c2_build_payload`, `c2_stage_file`, `c2_probe_redirector`.
+  - **Async jobs (2):** `job_create`, `job_status`.
+  - **Intent registry:** `DEFAULT_REGISTRY` registers 95 typed intents (including 23 `entra.*` intents) built via `IntentRegistry` and typed command builders.
 - **Safety Boundary:** AI agents cannot pass arbitrary shell commands. Every request is parsed as a typed Pydantic intent validated by the policy engine.
 
 ---
@@ -89,7 +94,7 @@ RedStrike eliminates shell injection vulnerabilities by constructing argument ve
 | `AdcsModernBuilder` | 2024–2026 Modern ADCS Vectors | ESC16 weak mapping audits and ESC17 (`pyesc17`) cross-realm certificate abuse |
 | `SqlBuilder` | MSSQL Database Instances | Linked database queries, `xp_cmdshell` execution |
 | `WinRSBuilder` | Windows Remote Management | WinRM / WinRS command execution |
-| `C2Adapters` | C2 Implants (Sliver, Meridian, Mythic, Havoc, Adaptix) | Per-backend tasking: Sliver (`shell`, `execute_assembly`, `psexec`, `list_sessions`); Meridian (`task`, `shell` — async queue+poll; `execute_assembly`/`psexec` rejected: no such modules); Mythic/Apollo (`shell`, `execute_assembly`, `psexec`, `list_sessions`); Havoc (`shell`, `execute_assembly`, `list_sessions` — no `psexec`); Adaptix (`shell`, `list_sessions` only). Covert DNS TXT tunneling is Meridian-only. |
+| `C2Adapters` | C2 Implants (Sliver, Meridian, Mythic, Havoc, Adaptix) | Per-backend tasking: Sliver (`shell`, `execute_assembly`, `list_sessions`; `psexec` rejected `rc=2` — interactive console required); Meridian (`task`, `shell` — async queue+poll; `execute_assembly`/`psexec` rejected: no such modules); Mythic/Apollo (`shell`, `execute_assembly`, `list_sessions`; `psexec` rejected `rc=2` — Apollo has no psexec module); Havoc (`shell`, `execute_assembly`, `list_sessions`; no `psexec`); Adaptix (`shell`, `list_sessions`; `execute_assembly`/`psexec` rejected). Covert DNS TXT tunneling is Meridian-only. |
 | `EntraBuilder` | Entra ID / Hybrid Identity | `az rest` Graph queries, AzureHound/Roadrecon collection, Seamless-SSO ticket forging (`cloud_takeover` gate), PRT workflows, ADFS spray shim |
 
 **Secret Redaction Invariant:** Builders mask plaintext passwords, NT hashes, and Kerberos keys in argv (logging + the activity journal); derived outputs (API/MCP responses, `--json` summaries, reports) are scrubbed of captured credential material (`REDSTRIKE_RAW_OUTPUT=1` opts out locally), and reports mask secrets unless `--include-secrets` is passed.
@@ -106,7 +111,7 @@ RedStrike seamlessly dispatches commands across heterogeneous infrastructure:
    - **Sliver** (v1.7.7): In-memory assembly execution and remote commands through the `sliver-client` CLI (`127.0.0.1:31337`).
    - **Meridian**: in-house Go implant driven through the `c2stack-meridian-1` container CLI (`sessions --json`, `exec --json <sid> -- <cmd>`, `results --json`); tasks are asynchronous (beacon-interval poll, base64 stdout/stderr); built-in modules are `exec/download/upload/sleep/exit` (no `execute-assembly`/`psexec`); supports HTTP and DNS TXT egress (see C2Stack docs for transport detail).
    - **Mythic** (Apollo): REST webhooks behind JWT auth on the published UI port (`127.0.0.1:7443`); assembly tasking stages files via the upload webhook and reads results from the `response` table.
-   - **Havoc & Adaptix**: No direct operator REST API — dispatched through C2Stack's Flight Control portal HTTP API (`http://127.0.0.1:8000`): unified session table (`/api/ops/sessions`), per-framework tasking (`/api/ops/task`), and results polling.
+   - **Havoc & Adaptix**: Havoc has no direct operator REST API and Adaptix's official REST endpoint is self-signed/lab-local; both are dispatched through C2Stack's Flight Control portal HTTP API (`http://127.0.0.1:8000`): unified session table (`/api/ops/sessions`), per-framework tasking (`/api/ops/task`), and results polling. The portal client accepts all five frameworks, with strict async task-ID correlation and backend-aware assembly execution.
    - **Full-stack lifecycle (`redstrike c2`)**: the same Flight Control API is also used to build implants server-side for every framework (Sliver/Havoc/Adaptix/Mythic), stage files into Mythic (`agent_file_id` for COFF/assembly tasking), and verify redirector routing — so a campaign can generate its own access instead of assuming sessions exist. `--c2-backend auto` selects the first framework with a live session and a missing `--c2-session` is resolved from the fleet.
 4. **Cloud & Azure (Entra ID):** Extensible runner interface for Microsoft Graph API queries, Az CLI cmdlets, Azure AD Connect sync abuse, and hybrid identity token replay.
 
@@ -153,4 +158,13 @@ The deterministic offline agent example (`examples/agent/redstrike_agent.py --of
 
 ## 8. Web Cockpit (`/ui/`)
 
-The pre-built static SPA (`redstrike/ui/dist/`, no Node.js runtime required) is mounted by the API at `/ui/` when `index.html` is present. Tabs cover Attack Graph (Cytoscape DAG with live per-node states and node inspector), Campaign Deck (phase controls, HITL approval modal, recommendations), Credential Vault (masked ledger with audited reveal), C2 Fleet, Live Journal (SSE stream over `GET /campaign/events/{engagement}` using `fetch()` + `ReadableStream` so `X-API-Key` is sent on authenticated remote APIs), Environment/topology, and Teardown. The API applies a strict CSP (`script-src 'self'`), escapes target-derived metadata, and still enforces auth, rate limiting, scope policy, and HITL gates for every UI-backed request.
+The pre-built static SPA (`redstrike/ui/dist/`, no Node.js runtime required) is mounted by the API at `/ui/` when `index.html` is present. Tabs cover Attack Graph (Cytoscape DAG with live per-node states and node inspector), Campaign Deck (phase controls, HITL approval modal, recommendations), Credential Vault (masked ledger with audited reveal), C2 Fleet, Live Journal (SSE stream over `GET /campaign/events/{engagement_id}` using `fetch()` + `ReadableStream` so `X-API-Key` is sent on authenticated remote APIs), Environment/topology, and Teardown. The API applies a strict CSP (`script-src 'self'`), escapes target-derived metadata, and still enforces auth, rate limiting, scope policy, and HITL gates for every UI-backed request.
+
+---
+
+## 9. Security Controls, Audit Logging & Runtime Configuration
+
+- **API surface & auth:** `create_app()` exposes 40 OpenAPI route paths/operations. Every protected route calls centralized `_require_auth`; non-loopback callers (or loopback requests carrying proxy headers unless `REDSTRIKE_TRUST_PROXY=1`) must present `X-API-Key` when an API key is configured and are rate-limited per caller + route path. This includes `GET /jobs/{job_id}` as well as AD, campaign, builders, C2, topology, and stack routes.
+- **Centralized rate limiting & body cap:** Rate limits use an in-memory sliding window by default and a shared SQLite-backed window (`api/ratelimit.py`) when `REDSTRIKE_RATE_LIMIT_DB` is configured (or when `redstrike-api` passes its default path under `<redstrike home>`). Streaming request bodies above `REDSTRIKE_MAX_BODY_BYTES` (default 5 MiB; `0` disables) return HTTP 413.
+- **Structured audit logging:** `redstrike/core/audit.py` emits sanitized JSON records on the `redstrike.audit` logger and, when `REDSTRIKE_AUDIT_LOG` is set, appends JSONL to that path. Wired events include `auth_denied`, `rate_limited`, `scope_denied`, `hitl_approved`, `hitl_blocked`, `credential_revealed`, and `c2_dispatched`; secrets, tokens, hashes, API keys, and credential-like argv values are redacted before emission.
+- **Immutable runtime configuration:** `redstrike/core/config.py::RuntimeConfig.from_env()` is a frozen dataclass resolving `api_key`, `host`, `port`, `rate_limit_db`, `redstrike_home`, `audit_log`, `c2stack_portal_url`, `c2stack_api_key`, `ungated`, and `require_hitl`. `api/server.py` (`create_app()` / `main()`) and `cli/ui.py` resolve it once at startup; explicit CLI flags take precedence over environment values, and the resolved object is attached to `app.state.config`.

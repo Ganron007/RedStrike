@@ -29,7 +29,7 @@ Bring your own target environments, attack graphs, and seeds. RedStrike ships st
 | | |
 |---|---|
 | Package | `redstrike` |
-| Commands | `redstrike` (`graph` / `campaign` / `report` / `c2` / `stage` / `install` / `replay` / `api` / `console` / `ui` / `check`) · `redstrike-api` · `redstrike-mcp` |
+| Commands | `redstrike` (`graph` / `campaign` / `report` / `c2` / `stage` / `install` / `replay` / `api` / `console` / `ui` / `check`; `redstrike --version`) · `redstrike-api` · `redstrike-campaign` · `redstrike-mcp` |
 | C2 Integration | Native **[C2Stack](https://github.com/Ganron007/C2Stack)** (Sliver, Meridian, Mythic, Havoc & Adaptix — fleet view, server-side builds, staging, tasking) |
 | Generic Graph Templates | [`generic-ad-recon.yaml`](redstrike/data/generic-ad-recon.yaml) · [`generic-adcs-audit.yaml`](redstrike/data/generic-adcs-audit.yaml) · [`generic-privilege-escalation.yaml`](redstrike/data/generic-privilege-escalation.yaml) · [`generic-rbcd-coercion.yaml`](redstrike/data/generic-rbcd-coercion.yaml) · [`generic-entra-recon.yaml`](redstrike/data/generic-entra-recon.yaml) |
 | Architecture & Modes | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
@@ -95,8 +95,8 @@ The current scope file supports AD host/domain lists and Entra tenant/domain lis
   <img src="assets/redstrike-architecture.svg" alt="RedStrike Architecture" width="100%">
 </p>
 
-1. **Ingress** — CLI (`redstrike {graph|campaign} {run|start|approve|status|stream|teardown|check}`, `redstrike c2 …`, `redstrike replay`, `redstrike ui`), HTTP (`/ad/*`, `/jobs`, `/campaign/*`, `/builders/*`, `/c2/*`), or FastMCP tools (`redstrike-mcp`).
-2. **Auth & Trust** — Local loopback trust by default; `X-API-Key` required for remote interfaces.
+1. **Ingress** — CLI (`redstrike {check|graph|campaign|c2|report|stage|install|replay|api|console|ui}`, `redstrike --version`), HTTP (`/ad/*`, `/jobs`, `/campaign/*`, `/builders/*`, `/c2/*`, `/health`, `/topology`), or FastMCP tools (`redstrike-mcp`, 37 tools).
+2. **Auth & Trust** — Local loopback trust by default (unless proxy headers are present); remote interfaces require `X-API-Key` and are centrally rate-limited on every protected route, including `GET /jobs/{job_id}`. Startup resolves once through immutable `RuntimeConfig.from_env()`; structured audit events are optional via `REDSTRIKE_AUDIT_LOG`.
 3. **Policy & Scope** — `ScopePolicy.assert_allowed` validates target IP/CIDRs and domains against `scope.yaml`.
 4. **HITL Gatekeeper** — Pauses high-risk operations in `gated` profile until the operator approves (append-only approvals log in engagement state).
 5. **Typed Builders (`shell=False`)** — Generates secure `list[str]` argument vectors or `CallSpec` C2 descriptors; eliminates shell injection.
@@ -130,8 +130,11 @@ cp redstrike/data/scope.example.yaml scope.yaml
 ### 3. Verify Environment
 
 ```bash
+redstrike --version   # redstrike 0.6.0
 redstrike check
 ```
+
+Subcommand parsers are passed through, so `redstrike graph --help`, `redstrike c2 --help`, and the other `<command> --help` forms work alongside top-level `redstrike --help`.
 
 ---
 
@@ -202,11 +205,11 @@ redstrike report --engage default                      # markdown deliverable (m
 redstrike report --engage default --format json --out report.json
 redstrike report --engage default --include-secrets    # raw passwords/hashes (operator choice)
 redstrike campaign teardown --engage default           # list pending cleanup actions
-redstrike campaign teardown --engage default --execute # run them (nodes declare teardown: in the graph)
-redstrike console --engage default                     # read-only live dashboard (--watch to follow)
+redstrike campaign teardown --engage default --scope scope.yaml --execute # run them (nodes declare teardown: in the graph)
+redstrike console --engage default                     # read-only live dashboard (--watch to follow; --ledger-root overrides storage root)
 ```
 
-Tools are provided, not vendored: `redstrike check` prints per-tool install recipes and probes versions (locally, inside a container, or on the Windows beachhead), `REDSTRIKE_LINUX_CONTAINER=c2stack-kali` runs Linux tooling via `docker exec` in C2Stack's Kali workstation, `REDSTRIKE_WINDOWS_TOOLS_DIR` lets Windows intents resolve bare tool names on the target, and `redstrike stage --download` fetches **sha256-pinned** upstream releases (SharpHound/mimikatz/SharpSCCM) onto the beachhead (Rubeus upstream is source-only — `--file` with recorded hash). See `docs/SETUP.md` → *Tool provisioning*.
+`redstrike campaign`, `report`, `replay`, and `console` accept `--ledger-root <dir>` to override the default `REDSTRIKE_HOME` / `~/.redstrike/engagements` location. Tools are provided, not vendored: `redstrike check` prints per-tool install recipes and probes versions (locally, inside a container, or on the Windows beachhead), `REDSTRIKE_LINUX_CONTAINER=c2stack-kali` runs Linux tooling via `docker exec` in C2Stack's Kali workstation, `REDSTRIKE_WINDOWS_TOOLS_DIR` lets Windows intents resolve bare tool names on the target, and `redstrike stage --tool <name> --download` fetches **sha256-pinned** upstream releases (SharpHound/mimikatz/SharpSCCM) onto the beachhead (Rubeus upstream is source-only — `--file` with recorded hash). See `docs/SETUP.md` → *Tool provisioning*.
 
 The credential ledger is HMAC-SHA256 sealed (tamper-evident). Unsealed legacy files must be migrated explicitly with `CredentialLedger.import_legacy(...)`; `REDSTRIKE_LEDGER_UNVERIFIED=1` is a recovery override for damaged data, not normal migration. Install the `crypto` extra and set `REDSTRIKE_LEDGER_ENCRYPT=1` for AES-256-GCM encryption at rest.
 
@@ -248,6 +251,10 @@ redstrike-api --scope scope.yaml --profile autonomous --api-key "$REDSTRIKE_API_
 redstrike-mcp --api http://127.0.0.1:8890
 ```
 
+The FastMCP bridge exposes 37 tools (AD enumeration, campaign lifecycle/graphs/teardown/recommendations, typed intent preview/execute, direct C2 adapters, C2Stack operations, and async jobs); `DEFAULT_REGISTRY` registers 95 typed intents. Pass `--api-key` or set `REDSTRIKE_API_KEY` when the API is key-protected; non-local plain `http://` API URLs are refused (use HTTPS).
+
+`redstrike api` is an alias for `redstrike-api`; when `--host`/`--port` are omitted it reads `REDSTRIKE_HOST` / `REDSTRIKE_PORT` (defaults `127.0.0.1:8890`), and explicit CLI flags take precedence.
+
 #### FastMCP Client Configuration
 
 **Claude Desktop (`claude_desktop_config.json`):**
@@ -280,9 +287,10 @@ Zero-install browser command center — the API serves a pre-built static SPA (n
 
 ```bash
 redstrike ui        # starts the API if needed, opens http://127.0.0.1:8890/ui/
+redstrike ui --api http://192.0.2.10:8890 --api-key "$REDSTRIKE_API_KEY" --no-browser  # non-loopback requires a key
 ```
 
-The cockpit renders the attack graph (Cytoscape) with live node states (pending / executing / verified / gated / failed), a one-click HITL approval modal when a high-risk step pauses, the masked credential ledger (reveals are audited in the engagement state), and the SSE journal stream. Point it at any graph with `POST /campaign/graph`; live state comes from `POST /campaign/status` and `GET /campaign/events/{engagement}`.
+`redstrike ui` copies the API key from `--api-key` or `REDSTRIKE_API_KEY` and enforces the same non-loopback rule as the API: a non-loopback `--api` URL without a key exits with an error. The cockpit renders the attack graph (Cytoscape) with live node states (pending / executing / verified / gated / failed), a one-click HITL approval modal when a high-risk step pauses, the masked credential ledger (reveals are audited in the engagement state), and the SSE journal stream. Point it at any graph with `POST /campaign/graph`; live state comes from `POST /campaign/status` and `GET /campaign/events/{engagement_id}`.
 
 ### Reference agent loop (`examples/agent/redstrike_agent.py`)
 

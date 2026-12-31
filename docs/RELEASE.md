@@ -9,12 +9,19 @@ tests must pass before release, not afterward.
 ## Public-tree checklist (run before a GitHub push)
 
 1. `ruff check .`
-2. `pytest -q`
-3. `redstrike check` — core must be `ok`
-4. README version badge matches `pyproject.toml`
-5. Secret scan on **tracked** files: no lab IPs, no private SSH keys, no live API keys, no real passwords
-6. `scope.yaml` is gitignored and untracked
-7. Docs: [SETUP.md](SETUP.md) + [SECURITY.md](SECURITY.md) still match the CLIs
+2. `mypy redstrike`
+3. `node --check redstrike/ui/dist/app.js`
+4. `pytest -q`
+5. `redstrike check` — core must be `ok`
+6. README version badge matches `pyproject.toml`
+7. Secret scan on **tracked** files: no lab IPs, no private SSH keys, no live API keys, no real passwords
+8. `scope.yaml` is gitignored and untracked
+9. Docs: [SETUP.md](SETUP.md) + [SECURITY.md](SECURITY.md) still match the CLIs
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the same static gates (`ruff check .`,
+`mypy redstrike`, `node --check redstrike/ui/dist/app.js`, Playwright Chromium install,
+`pytest -q`) plus a `tracked-source-wheel` job that builds and smoke-tests a wheel from
+tracked source only.
 
 ## GitHub tag (operator)
 

@@ -77,16 +77,19 @@ pip install -e ".[dev,mcp]"
 ```
 
 - Default extra is enough for the API and campaign CLI.
-- `[dev]` adds pytest and ruff.
+- `[dev]` adds pytest, ruff, mypy (with `types-PyYAML` / `types-requests`), httpx, and Playwright.
 - `[mcp]` adds the MCP server extra.
 
-Confirm the CLIs exist:
+Confirm the CLIs and version:
 
 ```bash
+redstrike --version
 redstrike --help
 redstrike-api --help
 redstrike-campaign --help
 ```
+
+Subcommand options are available through passthrough help as well: `redstrike graph --help`, `redstrike campaign --help`, `redstrike c2 --help`, `redstrike ui --help`, and the other `<command> --help` forms.
 
 Python import:
 
@@ -113,7 +116,7 @@ Read the four blocks:
 | **Operator tools (live `--execute` only)** | `missing` is fine for dry-run. `nxc`/`netexec`, `certipy`, `bloodyAD`, plus `ssh`/`bash` are required only for live `--execute`. |
 | **Toolchain manifest** | Per-tool install recipes and version probes (`ok`/`WARN`/`missing`). |
 
-Exit codes: `0` core OK; `1` core fail; `2` `--execute-ready` PATH tools missing; `3` `--version-gated` manifest mismatch. Useful flags: `--json`, `--version-gated`, `--ungated`.
+Exit codes: `0` core OK; `1` core fail (or graph unreadable); `2` `--execute-ready` PATH tools missing or `--graph` readiness missing tools; `3` `--version-gated` manifest mismatch. Useful flags: `--json`, `--version-gated`, `--ungated`, `--graph <file>`.
 
 JSON (for scripts):
 
@@ -210,6 +213,12 @@ redstrike-api --scope scope.yaml --profile standalone --api-key $env:REDSTRIKE_A
 ```
 
 Keep the process bound to `127.0.0.1` unless you have a deliberate exposure plan.
+`redstrike-api` (also available as `redstrike api`) resolves startup settings through
+immutable `RuntimeConfig.from_env()`: when `--host` / `--port` are omitted it reads
+`REDSTRIKE_HOST` / `REDSTRIKE_PORT` (defaults `127.0.0.1` / `8890`), and explicit CLI
+flags take precedence. `--rate-limit-db` defaults to
+`REDSTRIKE_RATE_LIMIT_DB` or `<redstrike_home>/rate-limit.db` (`~/.redstrike/rate-limit.db`
+when `REDSTRIKE_HOME` is unset).
 
 In another terminal (venv active), health:
 
@@ -236,6 +245,18 @@ redstrike-mcp --api http://127.0.0.1:8890
 ```
 
 A sample client snippet is in `redstrike/api/redstrike-mcp.json`. Point it at loopback only.
+The MCP bridge accepts `--api-key` or `REDSTRIKE_API_KEY` for key-protected APIs and refuses
+remote plain `http://` API URLs (use HTTPS off-box).
+
+Cockpit:
+
+```bash
+redstrike ui                 # starts the API if needed and opens http://127.0.0.1:8890/ui/
+redstrike ui --no-browser    # start/serve without opening a browser tab
+```
+
+`redstrike ui` enforces the same non-loopback rule as the API: a non-loopback `--api` URL
+requires `--api-key` or `REDSTRIKE_API_KEY` (otherwise it exits with a CLI error).
 
 ---
 
@@ -271,6 +292,10 @@ Standalone `--execute` remains operator-gated. Setting `CADRE_ROOT` opts into
 the CADRE-integrated profile, where HITL gates are disabled unless
 `REDSTRIKE_REQUIRE_HITL=1` is set. With approval prompts disabled, gated graph
 nodes still require `allow_high_risk: true` in the scope policy.
+
+Engagement/ledger storage defaults to `REDSTRIKE_HOME` (or `~/.redstrike/engagements`);
+`redstrike campaign`, `report`, `replay`, and `console` accept `--ledger-root <dir>` to override it
+for a single invocation.
 
 Optional SSH to a Windows beachhead (no defaults in this repo):
 
@@ -320,7 +345,7 @@ redstrike graph run --engage default --beachhead windows --phase 1-3 --c2 --c2-b
 Notes:
 - The Flight Control portal also exposes a unified live session table (`GET /api/ops/sessions`) across all five frameworks — handy for discovering session ids before tasking.
 - Havoc in-memory .NET execution (`dotnet`) requires the assembly staged inside the portal container first: `docker cp <assembly> c2stack-portal-1:/tmp/`.
-- Mythic task output is read from Mythic's `response` table via the `c2stack-mythic_postgres-1` container; lateral movement goes through `c2.mythic.psexec` (agent command tasking — where the agent lacks it, use `shell` + `sc.exe`).
+- Mythic task output is read from Mythic's `response` table via the `c2stack-mythic_postgres-1` container. Apollo has no `psexec` module: `c2.mythic.psexec` rejects with `rc=2`; use `jump_psexec`/`jump_wmi` tasking or `shell` + `sc.exe` instead.
 
 For the served RedStrike API and cockpit, configure C2 destinations on the API
 process: `C2STACK_PORTAL_URL` for C2Stack, `REDSTRIKE_C2_MYTHIC_ENDPOINT`
@@ -423,6 +448,21 @@ Environment reference (all optional; exactly one of container/ssh for Linux):
 | `REDSTRIKE_WINDOWS_TOOLS_DIR` | Windows tool directory (`;`-separated; first entry used); intents resolve bare `.exe` names there and `redstrike check` probes it over SSH |
 | `REDSTRIKE_WINDOWS_KNOWN_HOSTS` | pin the beachhead host key (strict checking) instead of accept-new |
 | `REDSTRIKE_LINUX_TOOLS_DIR` | tool directory on the container/ssh Linux target (e.g. an isolated venv bin) — bare names resolve there instead of the host PATH |
+
+API/runtime environment (all optional; see `.env.example`):
+
+| Variable | Meaning |
+|---|---|
+| `REDSTRIKE_API_KEY` | `X-API-Key` value required for remote API callers (also used by MCP/UI clients) |
+| `REDSTRIKE_HOST` / `REDSTRIKE_PORT` | Default API bind address/port when CLI flags are omitted (defaults `127.0.0.1` / `8890`) |
+| `REDSTRIKE_HOME` | Base directory for engagement state/ledger/rate-limit DB (default `~/.redstrike`) |
+| `REDSTRIKE_RATE_LIMIT_DB` | Shared SQLite rate-limit window across API workers/restarts |
+| `REDSTRIKE_AUDIT_LOG` | Optional JSONL sink for sanitized structured audit events (`redstrike.core.audit`) |
+| `REDSTRIKE_REQUIRE_HITL` | `1` forces HITL approval even when `CADRE_ROOT` integration is enabled |
+| `REDSTRIKE_TRUST_PROXY` | `1` trusts a local reverse proxy's forwarded headers (otherwise proxy headers make loopback callers remote) |
+| `REDSTRIKE_MAX_BODY_BYTES` | Request-body cap in bytes (default 5 MiB; `0` disables) |
+| `REDSTRIKE_LEDGER_KEY` / `REDSTRIKE_LEDGER_ENCRYPT` / `REDSTRIKE_LEDGER_UNVERIFIED` | Ledger sealing/encryption/recovery controls |
+| `C2STACK_PORTAL_URL` / `C2STACK_API_KEY` | Server-configured C2Stack Flight Control endpoint and optional operator API key |
 
 **Isolated toolchain (recommended for a dedicated attack box):** `redstrike install --apply --venv /opt/redstrike/venv` creates a venv on the target, installs the pip tools there (go/apt recipes stay system), and prints the `REDSTRIKE_LINUX_TOOLS_DIR=/opt/redstrike/venv/bin` to export — so RedStrike never depends on the host's system packages.
 

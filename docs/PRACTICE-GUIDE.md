@@ -18,7 +18,7 @@ Modern Active Directory (AD) and Active Directory Certificate Services (ADCS) en
 │ • Analyzes domain topology & graphs  │ • Enforces hard boundaries (`scope.yaml` validation)     │
 │ • Plans strategic kill-chains        │ • ✋ Pauses for Human Operator approval on high-risk jumps│
 │ • Selects structured intent tools    │ • Generates typed `CallSpec` / `argv` (`shell=False`)     │
-│ • In-Memory C2 via C2Stack (Sliver)  │ • Masks passwords and NT hashes in real time              │
+│ • In-Memory C2 via C2Stack (5 fw)    │ • Masks passwords and NT hashes in real time              │
 │ • Consumes factual `EvidenceRecord`  │ • Dual-mode execution (Direct standard vs C2-enabled)     │
 └──────────────────────────────────────┴───────────────────────────────────────────────────────────┘
 ```
@@ -89,7 +89,7 @@ redstrike-campaign run --phase 1-3 --beachhead windows --operator linux --engage
 
 ## 4. Connecting External LLM Agents via MCP
 
-RedStrike exposes an **Intent-Level MCP Server (`redstrike-mcp`)** enabling Claude Desktop, Cursor, and custom agent swarms to interact safely.
+RedStrike exposes an **Intent-Level MCP Server (`redstrike-mcp`)** with **37 tools** over the REST API and **95 registered typed intents** (including 23 `entra.*` intents), enabling Claude Desktop, Cursor, and custom agent swarms to interact safely.
 
 ### Step 1: Start the Local API Server
 Generate an internal API key and launch the service:
@@ -139,6 +139,8 @@ Add to `.vscode/mcp.json` in your workspace root:
   }
 }
 ```
+
+`REDSTRIKE_API_KEY` is optional for loopback-only APIs; you can also pass `--api-key` explicitly. Non-local API URLs must use HTTPS.
 
 ---
 
