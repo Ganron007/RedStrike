@@ -295,7 +295,7 @@ redstrike ui        # starts the API if needed, opens http://127.0.0.1:8890/ui/
 redstrike ui --api http://192.0.2.10:8890 --api-key "$REDSTRIKE_API_KEY" --no-browser  # non-loopback requires a key
 ```
 
-`redstrike ui` copies the API key from `--api-key` or `REDSTRIKE_API_KEY` and enforces the same non-loopback rule as the API: a non-loopback `--api` URL without a key exits with an error. The cockpit renders the attack graph (Cytoscape) with live node states (pending / executing / verified / gated / failed), a one-click HITL approval modal when a high-risk step pauses, the masked credential ledger (reveals are audited in the engagement state), and the SSE journal stream. Point it at any graph with `POST /campaign/graph`; live state comes from `POST /campaign/status` and `GET /campaign/events/{engagement_id}`.
+`redstrike ui` copies the API key from `--api-key` or `REDSTRIKE_API_KEY` and enforces the same non-loopback rule as the API: a non-loopback `--api` URL without a key exits with an error. The cockpit renders the attack graph (Cytoscape) with live node states (pending / executing / verified / gated / failed), a one-click HITL approval modal when a high-risk step pauses, the masked credential ledger (reveals are audited in the engagement state), a Campaign Deck with C2 route controls (enable, backend, session picker; endpoint stays server-configured), an approval/reveal audit-history view, and the scrubbed SSE journal stream. Point it at any graph with `POST /campaign/graph`; live state comes from `POST /campaign/status` and `GET /campaign/events/{engagement_id}`.
 
 ### Reference agent loop (`examples/agent/redstrike_agent.py`)
 

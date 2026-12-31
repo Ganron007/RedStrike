@@ -85,6 +85,11 @@ def _sanitize(value: Any, key: str = "") -> Any:
     return _scrub_string(str(value))
 
 
+def sanitize_value(value: Any, key: str = "") -> Any:
+    """Return a recursively sanitized copy of an event field value."""
+    return _sanitize(value, key)
+
+
 def audit_event(event: str, **fields: Any) -> dict[str, Any]:
     """Emit one sanitized structured audit record and return it."""
     record: dict[str, Any] = {
@@ -113,4 +118,4 @@ def audit_event(event: str, **fields: Any) -> dict[str, Any]:
     return record
 
 
-__all__ = ["AUDIT_LOGGER_NAME", "audit_event"]
+__all__ = ["AUDIT_LOGGER_NAME", "audit_event", "sanitize_value"]

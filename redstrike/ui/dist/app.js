@@ -27,6 +27,11 @@ const state = {
   journalEvents: [],
   credentials: [],
   c2Sessions: [],
+  c2Enabled: sessionStorage.getItem("rs.c2Enabled") === "true",
+  c2Backend: sessionStorage.getItem("rs.c2Backend") || "sliver",
+  c2Session: sessionStorage.getItem("rs.c2Session") || "",
+  approvals: [],
+  reveals: [],
   teardownActions: [],
   topology: null,
   cy: null,
@@ -796,12 +801,31 @@ function renderC2Backends(backends = {}) {
   });
 }
 
+function renderC2SessionOptions() {
+  const list = $("runC2SessionList");
+  if (!list) return;
+  const backend = ($("runC2Backend")?.value || state.c2Backend || "").toLowerCase();
+  list.innerHTML = "";
+  state.c2Sessions.forEach((session) => {
+    const sid = String(session.session_id || session.id || "");
+    if (!sid) return;
+    if (backend && backend !== "auto" && String(session.backend || "").toLowerCase() !== backend) {
+      return;
+    }
+    const opt = document.createElement("option");
+    opt.value = sid;
+    opt.label = [session.backend, session.hostname, session.username].filter(Boolean).join(" · ");
+    list.appendChild(opt);
+  });
+}
+
 function renderC2Fleet() {
   const tbody = $("c2TableBody");
   const empty = $("c2EmptyHint");
   const badge = $("c2Badge");
   const sessions = state.c2Sessions;
   if (badge) badge.textContent = sessions.length;
+  renderC2SessionOptions();
 
   if (!tbody) return;
   tbody.innerHTML = "";
@@ -1032,6 +1056,47 @@ function exportJournal() {
 }
 
 /* ================= STATUS & HITL GATE MODAL ================= */
+function renderAuditList(el, items, renderer, emptyText) {
+  if (!el) return;
+  el.innerHTML = "";
+  if (!Array.isArray(items) || items.length === 0) {
+    const li = document.createElement("li");
+    li.className = "empty-hint";
+    li.textContent = emptyText;
+    el.appendChild(li);
+    return;
+  }
+  items.slice(-50).reverse().forEach((item) => {
+    const li = document.createElement("li");
+    li.textContent = renderer(item && typeof item === "object" ? item : {});
+    el.appendChild(li);
+  });
+}
+
+function renderAuditHistory() {
+  renderAuditList(
+    $("approvalHistoryList"),
+    state.approvals,
+    (entry) => {
+      const gate = entry.gate || "unknown";
+      const ts = entry.ts || "";
+      const note = entry.note ? ` — ${entry.note}` : "";
+      return `${gate} @ ${ts}${note}`;
+    },
+    "No explicit operator approvals recorded."
+  );
+  renderAuditList(
+    $("revealHistoryList"),
+    state.reveals,
+    (entry) => {
+      const name = entry.name || "unknown";
+      const ts = entry.ts || "";
+      return `${name} @ ${ts}`;
+    },
+    "No credential reveals recorded."
+  );
+}
+
 async function refreshStatus() {
   if (!state.engagement) return;
   try {
@@ -1039,6 +1104,14 @@ async function refreshStatus() {
       method: "POST",
       body: { engagement_id: state.engagement },
     });
+    const stState = st && typeof st.state === "object" && st.state ? st.state : {};
+    state.approvals = Array.isArray(st.approvals)
+      ? st.approvals
+      : (Array.isArray(stState.approvals) ? stState.approvals : []);
+    state.reveals = Array.isArray(st.reveals)
+      ? st.reveals
+      : (Array.isArray(stState.reveals) ? stState.reveals : []);
+    renderAuditHistory();
 
     state.credentials = st.credentials || [];
     renderCreds();
@@ -1133,6 +1206,15 @@ async function runCampaign(live = false) {
     resume: true,
   };
   if (state.graphPath) body.graph = state.graphPath;
+  const c2Enabled = $("runC2Enabled")
+    ? Boolean($("runC2Enabled").checked)
+    : Boolean(state.c2Enabled);
+  if (c2Enabled) {
+    body.c2_enabled = true;
+    body.c2_backend = ($("runC2Backend")?.value || state.c2Backend || "sliver").trim() || "sliver";
+    const sessionId = ($("runC2Session")?.value || state.c2Session || "").trim();
+    if (sessionId) body.c2_session = sessionId;
+  }
 
   try {
     showToast(`Launching ${live ? "LIVE" : "dry-run"} campaign execution (Phase ${phase})...`, "info");
@@ -1272,9 +1354,18 @@ function persist() {
   sessionStorage.setItem("rs.apiKey", state.apiKey);
   sessionStorage.setItem("rs.engage", state.engagement);
   sessionStorage.setItem("rs.graph", state.graphPath);
+  sessionStorage.setItem("rs.c2Enabled", state.c2Enabled ? "true" : "false");
+  sessionStorage.setItem("rs.c2Backend", state.c2Backend || "sliver");
+  sessionStorage.setItem("rs.c2Session", state.c2Session || "");
 }
 
 function initEventHandlers() {
+  if ($("runC2Enabled")) $("runC2Enabled").checked = Boolean(state.c2Enabled);
+  if ($("runC2Backend")) $("runC2Backend").value = state.c2Backend || "sliver";
+  if ($("runC2Session")) $("runC2Session").value = state.c2Session || "";
+  renderAuditHistory();
+  renderC2SessionOptions();
+
   // Navigation tabs
   document.querySelectorAll(".nav-tab").forEach((tab) => {
     tab.addEventListener("click", () => {
@@ -1376,8 +1467,25 @@ function initEventHandlers() {
   $("btnRefreshCreds")?.addEventListener("click", refreshStatus);
   $("btnExportCreds")?.addEventListener("click", exportCredentialsJSON);
 
-  // C2 Fleet
+  // C2 Fleet & run route controls
   $("btnRefreshC2")?.addEventListener("click", refreshC2Fleet);
+  $("runC2Enabled")?.addEventListener("change", (e) => {
+    state.c2Enabled = Boolean(e.target.checked);
+    persist();
+  });
+  $("runC2Backend")?.addEventListener("change", (e) => {
+    state.c2Backend = e.target.value || "sliver";
+    persist();
+    renderC2SessionOptions();
+  });
+  $("runC2Session")?.addEventListener("input", (e) => {
+    state.c2Session = e.target.value.trim();
+    persist();
+  });
+  $("runC2Session")?.addEventListener("change", (e) => {
+    state.c2Session = e.target.value.trim();
+    persist();
+  });
 
   // Journal
   $("journalFilter")?.addEventListener("input", () => {

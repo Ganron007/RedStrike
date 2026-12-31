@@ -1679,3 +1679,50 @@ a:hover {
   color: var(--crimson);
 }
 
+.c2-run-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+.c2-run-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.audit-history-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+}
+.audit-history-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.audit-history-list li {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 6px 8px;
+  font-size: 11px;
+  word-break: break-word;
+}
+.audit-history-list li.empty-hint {
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+@media (max-width: 800px) {
+  .audit-history-grid {
+    grid-template-columns: 1fr;
+  }
+}
+

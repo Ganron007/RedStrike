@@ -168,3 +168,90 @@ def test_cockpit_loads_bundled_graph_and_renders_nodes_cleanly() -> None:
         assert not console_errors, console_errors
         assert not page_errors, page_errors
         page.close()
+
+
+def test_cockpit_c2_route_controls_and_audit_history_use_safe_dom() -> None:
+    hostile_note = '</code><img src=x onerror="window.__auditXss = 1">'
+    run_payloads: list[dict] = []
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    status_payload = {
+        "engagement_id": "demo",
+        "state": {
+            "status": "complete",
+            "beachhead": "windows",
+            "operator": "linux",
+            "pending_gate": None,
+            "approved_gates": ["dcsync"],
+            "approvals": [
+                {"gate": "dcsync", "note": hostile_note, "ts": "2027-01-01T00:00:00Z"}
+            ],
+            "reveals": [{"name": "seed", "ts": "2027-01-01T00:01:00Z"}],
+        },
+        "credentials": [],
+        "teardown": [],
+        "completed_nodes": {},
+        "attempted_nodes": [],
+        "pending_gate": None,
+    }
+    with _serve_api() as base_url, _browser() as browser:
+        page: Page = browser.new_page()
+        page.on(
+            "console",
+            lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+        )
+        page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+        page.route(
+            "**/campaign/status",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(status_payload),
+            ),
+        )
+
+        def record_run(route) -> None:
+            try:
+                run_payloads.append(json.loads(route.request.post_data or "{}"))
+            except (ValueError, TypeError):
+                run_payloads.append({})
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"steps": [], "verified_count": 0, "summary": {}}),
+            )
+
+        page.route("**/campaign/run_phase", record_run)
+        response = page.goto(f"{base_url}/ui/", wait_until="domcontentloaded")
+        assert response is not None and response.status == 200
+        page.get_by_text("Connected", exact=True).wait_for(state="visible")
+
+        page.locator('.nav-tab[data-tab="campaign"]').click()
+        approvals = page.locator("#approvalHistoryList")
+        reveals = page.locator("#revealHistoryList")
+        approvals.get_by_text("dcsync", exact=False).first.wait_for(state="visible")
+        assert hostile_note in (approvals.text_content() or "")
+        assert approvals.locator("img, svg").count() == 0
+        assert page.evaluate("window.__auditXss || 0") == 0
+        assert "seed" in (reveals.text_content() or "")
+
+        page.locator("#runC2Enabled").check()
+        page.locator("#runC2Backend").select_option("mythic")
+        page.locator("#runC2Session").fill("callback-42")
+        page.locator("#btnDryRun").click()
+        page.wait_for_function("() => true")
+        for _ in range(50):
+            if run_payloads:
+                break
+            page.wait_for_timeout(100)
+        assert run_payloads, "Cockpit did not issue /campaign/run_phase"
+        payload = run_payloads[-1]
+        assert payload["engagement_id"] == "demo"
+        assert payload["dry_run"] is True
+        assert payload["c2_enabled"] is True
+        assert payload["c2_backend"] == "mythic"
+        assert payload["c2_session"] == "callback-42"
+        assert "c2_endpoint" not in payload
+        assert not console_errors, console_errors
+        assert not page_errors, page_errors
+        page.close()

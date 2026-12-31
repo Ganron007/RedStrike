@@ -291,6 +291,55 @@
             <p class="empty-hint">Load a graph and run a phase to see execution steps appear here.</p>
           </div>
         </div>
+
+        <div class="deck-card full-span">
+          <div class="card-header">
+            <h3>C2 Execution Route</h3>
+            <span class="badge-tag">Server-configured endpoint</span>
+          </div>
+          <div class="c2-run-controls">
+            <label class="c2-run-control" for="runC2Enabled">
+              <input type="checkbox" id="runC2Enabled"> Enable C2 routing
+            </label>
+            <label class="c2-run-control" for="runC2Backend">
+              Backend
+              <select id="runC2Backend" class="styled-select">
+                <option value="sliver">sliver</option>
+                <option value="meridian">meridian</option>
+                <option value="mythic">mythic</option>
+                <option value="havoc">havoc</option>
+                <option value="adaptix">adaptix</option>
+                <option value="auto">auto</option>
+              </select>
+            </label>
+            <label class="c2-run-control" for="runC2Session">
+              Session ID
+              <input id="runC2Session" class="path-input" list="runC2SessionList" placeholder="Leave blank to auto-select" spellcheck="false" autocomplete="off">
+              <datalist id="runC2SessionList"></datalist>
+            </label>
+          </div>
+          <p id="runC2Hint" class="empty-hint">Endpoint is server-configured (C2STACK_PORTAL_URL or adapter defaults). Refresh C2 Fleet to populate live session IDs.</p>
+        </div>
+
+        <div class="deck-card full-span">
+          <div class="card-header">
+            <h3>Approval &amp; Reveal Audit History</h3>
+          </div>
+          <div class="audit-history-grid">
+            <div>
+              <h4>HITL Approvals</h4>
+              <ul id="approvalHistoryList" class="audit-history-list">
+                <li class="empty-hint">No explicit operator approvals recorded.</li>
+              </ul>
+            </div>
+            <div>
+              <h4>Credential Reveals</h4>
+              <ul id="revealHistoryList" class="audit-history-list">
+                <li class="empty-hint">No credential reveals recorded.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 

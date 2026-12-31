@@ -70,6 +70,11 @@ purpose. Replace it only in a **local** copy.
   `hitl_approved`, `hitl_blocked`, `credential_revealed`, and `c2_dispatched`.
   API keys, passwords, tokens, NT hashes, and credential-like argv/string values
   are redacted before logging; audit sink failures never break requests.
+- The activity journal (`runtime/activity.py`) uses the same recursive
+  sanitization for every field before writing JSONL/log output or serving the
+  SSE stream; sensitive field names are redacted and credential-like string/argv
+  values are scrubbed. Credential reveals remain explicit audited actions in
+  `state.reveals`.
 
 ## Public Release Invariants
 

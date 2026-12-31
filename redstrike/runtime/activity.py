@@ -1,7 +1,9 @@
 """UTC activity journal for later log correlation (WinSec / Sysmon / Zeek / Suricata).
 
 One JSON object per line (JSONL) plus a parallel one-line .log.
-No passwords, hashes, or raw command output — argv is redacted.
+All fields are recursively sanitized (same redaction rules as the audit log):
+passwords, hashes, tokens, API keys, credential-like strings and argv values
+are never persisted.
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from redstrike.core.runner import redact_argv
+from redstrike.core.audit import sanitize_value
 
 
 def utc_now_ms() -> str:
@@ -42,10 +44,7 @@ class ActivityJournal:
         for key, value in fields.items():
             if value is None:
                 continue
-            if key == "argv" and isinstance(value, list):
-                record[key] = redact_argv(value)
-            else:
-                record[key] = value
+            record[key] = sanitize_value(value, key=key)
         if self.path is None:
             return record
         self.path.parent.mkdir(parents=True, exist_ok=True)
